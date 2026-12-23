@@ -154,7 +154,7 @@ make release-check VERSION=2.1.0   # lint, tests, signed and notarized dist/; pu
 make release VERSION=2.1.0         # the same, then tag, push and create the GitHub release
 ```
 
-The published release triggers [`cask.yml`](.github/workflows/cask.yml), which updates [`stigoleg/homebrew-tap`](https://github.com/stigoleg/homebrew-tap) from `Packaging/homebrew/`. Versions such as `2.1.0-rc.1` become prereleases and leave the cask alone. [`build.yml`](.github/workflows/build.yml) runs lint, tests and builds on macOS 14, 15 and 26 for every push and PR. [`release.yml`](.github/workflows/release.yml) is a manual CI fallback that needs the signing secrets. The git tag is the version; untagged builds are `0.0.0-dev`.
+The published release triggers [`cask.yml`](.github/workflows/cask.yml), which updates [`stigoleg/homebrew-tap`](https://github.com/stigoleg/homebrew-tap) from `Packaging/homebrew/`. Versions such as `2.1.0-rc.1` become prereleases and leave the cask alone. [`build.yml`](.github/workflows/build.yml) runs lint, tests and builds on macOS 15 and 26 for every push and PR. GitHub no longer offers macOS 14, so test that by hand. [`release.yml`](.github/workflows/release.yml) is a manual CI fallback that needs the signing secrets. The git tag is the version; untagged builds are `0.0.0-dev`.
 
 ```
 Sources/ClaudeProfileSwitcher/       app entry point (+ --doctor)
