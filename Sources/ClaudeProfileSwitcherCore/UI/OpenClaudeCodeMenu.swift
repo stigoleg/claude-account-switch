@@ -5,9 +5,19 @@ struct OpenClaudeCodeMenu: View {
     @Bindable var vm: AppViewModel
     /// Nil lists all profiles.
     var profile: Profile?
+    /// In the panel it looks like the rows around it.
+    var isRow = false
 
     var body: some View {
-        Menu("Open Claude Code") {
+        if isRow {
+            menu.menuStyle(.button).buttonStyle(FrameButtonStyle()).menuIndicator(.hidden)
+        } else {
+            menu
+        }
+    }
+
+    private var menu: some View {
+        Menu {
             if let profile {
                 folders(profile)
             } else {
@@ -15,6 +25,17 @@ struct OpenClaudeCodeMenu: View {
                     Menu(profile.name) { folders(profile) }
                         .disabled(vm.localState(for: profile) == .setupRequired)
                 }
+            }
+        } label: {
+            if isRow {
+                HStack(spacing: 10) {
+                    Image(systemName: "terminal").frame(width: 18).accessibilityHidden(true)
+                    Text("Open Claude Code")
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right").imageScale(.small).accessibilityHidden(true)
+                }
+            } else {
+                Text("Open Claude Code")
             }
         }
         .disabled(vm.layoutHealth != .healthy || vm.surfaces.cli == .notInstalled)
@@ -32,12 +53,6 @@ struct OpenClaudeCodeMenu: View {
             }
         }
         if !pinned.isEmpty { Divider() }
-        Button("Choose Folder…") {
-            guard
-                let folder = chooseFolder(
-                    message: "Choose the folder to work in with “\(profile.name)”.", "Open Claude Code")
-            else { return }
-            vm.openClaudeCode(with: profile, in: folder)
-        }
+        Button("Choose Folder…") { vm.chooseFolderForClaudeCode(profile) }
     }
 }

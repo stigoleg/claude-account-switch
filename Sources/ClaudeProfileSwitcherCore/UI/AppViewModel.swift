@@ -36,8 +36,9 @@ public final class AppViewModel {
     public var page: WindowPage?
     /// Where a switch that is under way goes.
     public private(set) var switchingTo: UUID?
-    /// Only a view can open a window; the one in the menu bar provides this.
-    public var openWindow: (() -> Void)?
+    /// Provided by `AppShell`, which has the window and the panel.
+    var openWindow: (() -> Void)?
+    var openSwitcher: (() -> Void)?
     /// The one sheet on the window; setup fills it. Setting another replaces it, so a
     /// follow-up never opens on top of the sheet that led to it.
     public var sheet: WindowSheet?
@@ -222,11 +223,7 @@ public final class AppViewModel {
             self.requestSwitch(to: profile)
         }
 
-        shortcut.onPress = { [weak self] in
-            guard let self else { return }
-            refreshFromDisk()
-            ProfileListMenu.show(self)
-        }
+        shortcut.onPress = { [weak self] in self?.openSwitcher?() }
         updates.isIdle = { [weak self] in self?.isIdle ?? false }
 
         if syncEnabled { startSync() }
@@ -427,7 +424,7 @@ public final class AppViewModel {
         NSApp.activate(ignoringOtherApps: true)
         // Attached to the window or sheet the user is in, so that it can't end
         // up behind it.
-        guard let window = NSApp.keyWindow, !(window is NSColorPanel) else { return alert.runModal() }
+        guard let window = NSApp.keyWindow, !(window is NSPanel) || window.isSheet else { return alert.runModal() }
         alert.beginSheetModal(for: window) { NSApp.stopModal(withCode: $0) }
         return NSApp.runModal(for: alert.window)
     }
@@ -559,10 +556,13 @@ public final class AppViewModel {
     /// Entry point used by every UI surface. Confirms with the user before
     /// switching if Claude Desktop is currently running — otherwise the swap
     /// would terminate their in-flight chat.
-    public func requestSwitch(to profile: Profile) {
-        guard profile.id != store.activeProfileID, confirmsSwitch(to: profile) else { return }
-        switchTo(profile)
+    @discardableResult
+    public func requestSwitch(to profile: Profile) -> Task<Void, Never>? {
+        guard profile.id != store.activeProfileID, confirmsSwitch(to: profile) else { return nil }
+        return switchTo(profile)
     }
+
+    var asksBeforeSwitching: Bool { manager.claudeApp.isClaudeRunning }
 
     // MARK: - The window
 
@@ -617,12 +617,12 @@ public final class AppViewModel {
         !isSwitching && terminalSignIns.isEmpty && !profilesWindowVisible
             && RunLoop.main.currentMode != .eventTracking && NSApp.modalWindow == nil
             && !NSApp.windows.contains {
-                $0.styleMask.contains(.titled) && ($0.isVisible || $0.isMiniaturized)
+                ($0.styleMask.contains(.titled) || $0 is SwitcherPanel) && ($0.isVisible || $0.isMiniaturized)
             }
     }
 
     private func confirmsSwitch(to profile: Profile) -> Bool {
-        guard manager.claudeApp.isClaudeRunning else { return true }
+        guard asksBeforeSwitching else { return true }
         return confirm(
             "Switch to “\(profile.name)”?",
             "Claude Desktop closes and opens again with this profile. A message you have not sent may be lost.",
@@ -1013,6 +1013,14 @@ public final class AppViewModel {
                 reportError(error.localizedDescription)
             }
         }
+    }
+
+    func chooseFolderForClaudeCode(_ profile: Profile) {
+        guard
+            let folder = chooseFolder(
+                message: "Choose the folder to work in with “\(profile.name)”.", "Open Claude Code")
+        else { return }
+        openClaudeCode(with: profile, in: folder)
     }
 
     // MARK: - Pinned folders

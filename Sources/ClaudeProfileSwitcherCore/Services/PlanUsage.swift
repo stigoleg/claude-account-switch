@@ -46,7 +46,7 @@ public struct PlanUsage: Equatable, Sendable {
     /// same limits.
     public func summary(now: Date = .now) -> String {
         let limits = [
-            fiveHour.map { "5-hour limit \($0.percentText)" }, sevenDay.map { "weekly limit \($0.percentText)" },
+            fiveHour.map { "5-hour limit \($0.percentText)" }, sevenDay.map { "weekly \($0.percentText)" },
         ]
         let text = limits.compactMap { $0 }.joined(separator: ", ")
         return "\(text.prefix(1).uppercased())\(text.dropFirst()) (\(Self.time(readAt, now: now)))"
