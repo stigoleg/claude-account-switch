@@ -1,10 +1,17 @@
+<img src="docs/images/icon.webp" alt="" width="96">
+
 # Claude Profile Switcher
 
-A macOS menu bar app for using several Claude accounts on one Mac. Each account gets its own profile, and one click switches both Claude Desktop and Claude Code (the CLI).
+A macOS menu bar app for using several Claude accounts on one Mac. Each account gets its own profile and its own color, and one click switches both Claude Desktop and Claude Code (the CLI).
 
 > Not affiliated with Anthropic. A personal tool, shared as is.
 
 [![build](https://github.com/stigoleg/claude-account-switch/actions/workflows/build.yml/badge.svg)](https://github.com/stigoleg/claude-account-switch/actions/workflows/build.yml)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/window-dark.webp">
+  <img src="docs/images/window-light.webp" alt="The window on the page of the active profile “Personal”: signed in to Claude Desktop and Claude Code, 63% of the 5-hour limit used, and one pinned folder" width="860">
+</picture>
 
 ## Why
 
@@ -41,26 +48,48 @@ Or download the notarized `.dmg` or `.zip` from the [latest release](https://git
 ## Getting started
 
 1. **Set up (once).** The window opens the first time you start the app. What you have in Claude now becomes your first profile. Your data is backed up first, one line is added to your shell startup files, and you sign in to Claude Code once more.
-2. **Add an account.** Menu bar icon → New Profile…, give it a name, and sign in to Claude Desktop, Claude Code or both.
-3. **Switch.** Click the icon in the menu bar and pick a profile, or press ⌘1 to ⌘9 while the menu is open. If Claude Desktop is open, it reopens with that profile. New terminal sessions use it too.
+2. **Add an account.** Click the icon in the menu bar, then New Profile. Give it a name and a color, and sign in to Claude Desktop, Claude Code or both.
+3. **Switch.** Click the icon in the menu bar and pick a profile. If Claude Desktop is open, it reopens with that profile. New terminal sessions use it too.
 
 ## Features
 
-Settings… in the menu opens a window with three panes: General, Profiles and Terminal.
+The window and the panel always have the color of the active profile, so you can see at a glance who you are. A filled circle is the active profile, an open circle is one you can switch to, and the ring around it shows how much of the 5-hour limit is used.
 
-**Profiles.** The list shows which profile is active and whether you are signed in. Click ⓘ to change the name and color, sign in or out of each app, copy settings, or delete the profile (to the Trash). Copying settings brings MCP servers, plugins, skills and settings from another profile, never sign-ins or history, and warns when passwords or keys may come along.
+**The panel.** Opens from the icon in the menu bar. Type to search, press Return to switch, or use the keys below. It shows the progress while Claude Desktop closes and opens again.
 
-**Open Claude Code with any profile.** Open Claude Code in the menu starts a session in a new terminal window with the profile and folder you choose. The active profile and Claude Desktop stay as they are. Works with Terminal and Ghostty; choose which in the Terminal pane. Ghostty asks you to allow it each time.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/panel-dark.webp">
+  <img src="docs/images/panel-light.webp" alt="The panel with a search field, three profiles with their usage, and buttons for opening Claude Desktop and Claude Code" width="406">
+</picture>
 
-**Pin a folder to a profile.** Under Pinned Folders in the Terminal pane, choose Add Folder. `claude` then always uses that profile in the folder and everything in it. The pin is a small file, so this does the same:
+| Key | What it does |
+|---|---|
+| Return | Switches to the selected profile |
+| ⌘1 to ⌘9 | Switches to that profile |
+| ⌥Return | Opens Claude Code with the selected profile, without switching |
+| ⌘N, ⌘, | New profile, Settings |
+| Esc | Clears the search, then closes the panel |
+
+**Keyboard shortcut.** Record one under Settings → General to open the panel in the middle of the screen from any app. It is off until you do.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.webp">
+  <img src="docs/images/settings-light.webp" alt="Settings, with login, keyboard shortcut, iCloud and updates" width="860">
+</picture>
+
+**A page for each profile.** Change the name and color, sign in or out of each app, see the usage, pin folders, copy settings, or delete the profile (to the Trash). Copying settings brings MCP servers, plugins, skills and settings from another profile, never sign-ins or history, and warns when passwords or keys may come along.
+
+**Open Claude Code with any profile.** Open Claude Code, in the panel or on a profile's page, starts a session in a new terminal window with the profile and folder you choose. The active profile and Claude Desktop stay as they are. Works with Terminal and Ghostty; choose which under Settings → Terminal. Ghostty asks you to allow it each time.
+
+**Pin a folder to a profile.** On the profile's page, choose Pin a Folder…. `claude` then always uses that profile in the folder and everything in it. The pin is a small file, so this does the same:
 
 ```bash
 echo "Work" > ~/repos/work-monorepo/.claude-profile
 ```
 
-Pins that were made this way show up in the list after you have used `claude` there. In the General pane you can also get a notification when you use `claude` in a folder pinned to another profile than the one Claude Desktop uses.
+Pins that were made this way show up on the page after you have used `claude` there. Under Settings → General you can also get a notification when you use `claude` in a folder pinned to another profile than the one Claude Desktop uses.
 
-**From the command line.** Profiles in Terminal is on after setup, for zsh, bash and fish; the Terminal pane turns it off for each of them or altogether. Next to `claude` you also get `claude-profile`:
+**From the command line.** Profiles in Terminal is on after setup, for zsh, bash and fish; Settings → Terminal turns it off for each of them or altogether. Next to `claude` you also get `claude-profile`:
 
 | Command | What it does |
 |---|---|
@@ -72,19 +101,17 @@ Pins that were made this way show up in the list after you have used `claude` th
 
 `list`, `current` and `pins` take `--json` for use in scripts.
 
-**Keyboard shortcut.** Record one in the General pane to get the list of profiles by the pointer in any app. It is off until you do.
-
-**Usage.** For Pro, Max and Ultra accounts, the menu and ⓘ show how much of the 5-hour and weekly limits is used. The numbers come from the status line in the shared Claude setup below, so they need that setup and update only while you use Claude Code in a terminal. The time next to them says how old they are.
+**Usage.** For Pro, Max and Ultra accounts, the panel and the profile's page show how much of the 5-hour and weekly limits is used. The numbers come from the status line in the shared Claude setup below, so they need that setup and update only while you use Claude Code in a terminal. The time next to them says how old they are.
 
 **iCloud sync.** Keeps the names, colors and deletions of your profiles the same on all your Macs. Sign-ins never sync, and a profile deleted on another Mac is not removed here without asking.
 
-**Shared Claude setup (optional).** A bundled Claude Code setup you can install per profile: a `CLAUDE.md` operating model, four subagents (`code-scout`, `doc-researcher`, `implementer`, `verifier`) with the Karpathy coding principles built in, two skills (`claude-profiles` answers which account a session uses and helps when something doesn't work, `deliverable-production` writes polished documents), a status line that also shows the profile, and a hook that pins subagent models. Add it under ⓘ in the list of profiles, or when creating a profile. Updating it updates every profile that uses it.
+**Shared Claude setup (optional).** A bundled Claude Code setup you can install per profile: a `CLAUDE.md` operating model, four subagents (`code-scout`, `doc-researcher`, `implementer`, `verifier`) with the Karpathy coding principles built in, two skills (`claude-profiles` answers which account a session uses and helps when something doesn't work, `deliverable-production` writes polished documents), a status line that also shows the profile, and a hook that pins subagent models. Add it on the profile's page, or when creating a profile. Updating it updates every profile that uses it.
 - Your own skills, hooks and settings are kept, and `settings.json` is backed up first.
 - "No permission prompts" is a separate choice that is off by default.
 - The status line and the hook need [jq](https://jqlang.org) (`brew install jq`).
 - Details and developer scripts are in [`SharedConfig/`](SharedConfig/README.md).
 
-**Diagnose & Repair.** Menu bar → Diagnose & Repair… checks your profiles, Claude Desktop's Cowork files, the `claude` command and the shared setup. Checking changes nothing. Fixes are per item, and Copy Report gives text you can paste into a support request. The same report works without the UI:
+**Diagnose & Repair.** A section in Settings that checks your profiles, Claude Desktop's Cowork files, the `claude` command and the shared setup. Checking changes nothing. Fixes are per item, and Copy Report gives text you can paste into a support request. The same report works without the UI:
 
 ```sh
 "/Applications/Claude Profile Switcher.app/Contents/MacOS/ClaudeProfileSwitcher" --doctor [--json] [--fix]
@@ -98,7 +125,7 @@ Pins that were made this way show up in the list after you have used `claude` th
 |---|---|
 | Cowork: `failed to open SDK binary … too many levels of symbolic links` | Run Diagnose & Repair. Either the Desktop folder is still a symlink from version 1 (the fix is setup), or there is a symlink in `claude-code-vm`/`vm_bundles`. The fix moves that folder to `ClaudeProfileSwitcher/repairs/` and Desktop downloads a fresh one. Delete the moved copy once Desktop works, because `vm_bundles` can be many GB. |
 | "Something needs repair before you can switch profiles" | Choose Diagnose & Repair… next to the message. It explains what is wrong and what each repair does. |
-| "No Claude profile is active" in the terminal | Profiles are turned off or setup is not finished. Open Settings… from the menu bar icon. |
+| "No Claude profile is active" in the terminal | Profiles are turned off or setup is not finished. Click the icon in the menu bar; the panel shows how to go on. |
 | An open terminal still uses the old account | Expected. Open a new terminal. |
 | Claude Desktop won't quit during a switch | The app force quits after 8 seconds. If that fails, quit it manually and retry. |
 | Go back to how things were before setup | Settings → General → Backup → Manage → Restore… |
