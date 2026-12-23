@@ -632,3 +632,121 @@ final class SharedConfigServiceTests: XCTestCase {
         }
     }
 }
+
+/// The status line of the shared setup, and what the app reads from it.
+final class StatusLineTests: XCTestCase {
+    private let fm = FileManager.default
+
+    /// Returns the status line without colors.
+    private func run(_ limits: String?, home: URL, configDirectory: URL?, session: String = "a") throws -> String {
+        let script = URL(fileURLWithPath: fm.currentDirectoryPath)
+            .appendingPathComponent("SharedConfig/claude-shared/statusline.sh")
+        let path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        guard path.split(separator: ":").contains(where: { fm.isExecutableFile(atPath: "\($0)/jq") }) else {
+            throw XCTSkip("jq is not installed")
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.arguments = [script.path]
+        let temporary = home.appendingPathComponent("tmp")
+        try fm.createDirectory(at: temporary, withIntermediateDirectories: true)
+        process.environment = ["HOME": home.path, "PATH": path, "TMPDIR": temporary.path].merging(
+            configDirectory.map { ["CLAUDE_CONFIG_DIR": $0.path] } ?? [:]
+        ) { $1 }
+        let input = Pipe()
+        let output = Pipe()
+        process.standardInput = input
+        process.standardOutput = output
+        try process.run()
+        let rateLimits = limits.map { #","rate_limits":\#($0)"# } ?? ""
+        input.fileHandleForWriting.write(
+            Data(#"{"session_id":"\#(session)","model":{"display_name":"Opus"}\#(rateLimits)}"#.utf8))
+        try input.fileHandleForWriting.close()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        return String(decoding: data, as: UTF8.self)
+            .replacingOccurrences(of: "\u{1b}\\[[0-9;]*m", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .newlines)
+    }
+
+    private func limits(_ five: Double, resets: Double, week: Double? = nil) -> String {
+        let weekly =
+            week.map { #","seven_day":{"used_percentage":\#($0),"resets_at":\#(Int(resets) + 500_000)}"# } ?? ""
+        return #"{"five_hour":{"used_percentage":\#(five),"resets_at":\#(Int(resets))}\#(weekly)}"#
+    }
+
+    func testShowsTheProfileOnlyWhenThereAreSeveral() throws {
+        let (home, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let work = Profile(name: #"Side \"project\""#)
+        let folder = home.appendingPathComponent("cli of work")
+        let config = home.appendingPathComponent(".config/claude-profile-switcher")
+        for url in [folder, config] { try fm.createDirectory(at: url, withIntermediateDirectories: true) }
+        func save(_ profiles: [Profile]) throws {
+            let manifest = CLIProfileDispatcherManifest(
+                activeProfileID: nil, realClaudePath: "",
+                profiles: profiles.map {
+                    .init(id: $0.id, name: $0.name, aliases: [], cliPath: $0.id == work.id ? folder.path : "/x")
+                })
+            try JSONEncoder().encode(manifest).write(to: config.appendingPathComponent("dispatcher.json"))
+        }
+        XCTAssertEqual(try run(nil, home: home, configDirectory: folder), "Opus", "works without the app")
+        try save([work])
+        XCTAssertEqual(try run(nil, home: home, configDirectory: folder), "Opus")
+        try save([work, Profile(name: "Private")])
+        XCTAssertEqual(try run(nil, home: home, configDirectory: folder), #"Side "project" · Opus"#)
+        XCTAssertEqual(try run(nil, home: home, configDirectory: nil), "Opus")
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: folder.path), [], "nothing to save")
+    }
+
+    func testAppReadsTheLimitsTheStatusLineSaved() throws {
+        let (home, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let now = Date().timeIntervalSince1970
+        _ = try run(limits(62.6, resets: now + 3600, week: 41), home: home, configDirectory: home)
+        var usage = try XCTUnwrap(PlanUsage.read(cliDirectory: home))
+        XCTAssertEqual(usage.fiveHour?.percentText, "63%")
+        XCTAssertEqual(usage.sevenDay?.percentText, "41%")
+        XCTAssertEqual(usage.readAt.timeIntervalSince1970, now, accuracy: 10)
+        XCTAssertTrue(usage.summary().hasPrefix("5-hour limit 63%, weekly limit 41% ("), usage.summary())
+        XCTAssertEqual(
+            try fm.contentsOfDirectory(atPath: home.path).sorted(), [PlanUsage.filename, "tmp"], "no temporary files")
+
+        // Another session gets on, while this one repeats what it had.
+        _ = try run(limits(70, resets: now + 3600, week: 42), home: home, configDirectory: home, session: "b")
+        _ = try run(limits(62.6, resets: now + 3600, week: 41), home: home, configDirectory: home)
+        _ = try run(nil, home: home, configDirectory: home)
+        XCTAssertEqual(PlanUsage.read(cliDirectory: home)?.fiveHour?.percentText, "70%")
+
+        // Signed in to another account, with less used.
+        _ = try run(limits(1, resets: now + 3000, week: 2), home: home, configDirectory: home, session: "c")
+        XCTAssertEqual(PlanUsage.read(cliDirectory: home)?.fiveHour?.percentText, "1%")
+
+        // The next period starts from the bottom.
+        _ = try run(limits(3, resets: now + 20_000, week: 42), home: home, configDirectory: home)
+        usage = try XCTUnwrap(PlanUsage.read(cliDirectory: home))
+        XCTAssertEqual(usage.fiveHour?.percentText, "3%")
+
+        // What was reset since is no longer shown.
+        let later = Date(timeIntervalSince1970: now + 30_000)
+        XCTAssertNil(PlanUsage.read(cliDirectory: home, now: later)?.fiveHour)
+        XCTAssertNotNil(PlanUsage.read(cliDirectory: home, now: later)?.sevenDay)
+        XCTAssertNil(PlanUsage.read(cliDirectory: home, now: later.addingTimeInterval(1_000_000)))
+    }
+
+    func testDamagedUsageFileIsIgnoredAndReplaced() throws {
+        let (home, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let file = home.appendingPathComponent(PlanUsage.filename)
+        let resets = Date().timeIntervalSince1970 + 3600
+        for text in [
+            "", "{", "[1]", #"{"read_at":"x"}"#, #"{"read_at":1,"rate_limits":{"five_hour":{"used_percentage":900}}}"#,
+        ] {
+            try text.write(to: file, atomically: true, encoding: .utf8)
+            XCTAssertNil(PlanUsage.read(cliDirectory: home), text)
+            _ = try run(limits(10, resets: resets), home: home, configDirectory: home, session: UUID().uuidString)
+            XCTAssertEqual(PlanUsage.read(cliDirectory: home)?.fiveHour?.percentText, "10%", text)
+        }
+    }
+}

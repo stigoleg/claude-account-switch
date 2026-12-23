@@ -36,13 +36,13 @@ If Homebrew warns that the tap is untrusted, run `brew trust --cask stigoleg/tap
 
 Or download the notarized `.dmg` or `.zip` from the [latest release](https://github.com/stigoleg/claude-account-switch/releases/latest). Requires macOS 14 (Sonoma) or newer.
 
-**Updates.** The app looks for new releases on GitHub and shows when there is one. Choose Update…, and it downloads, checks and installs the new version and opens again. Homebrew leaves updates to the app; to use Homebrew anyway, run `brew upgrade --cask --greedy claude-profile-switcher`. Version 2.0.0 and older can't update themselves, so update those with that command or a new download.
+**Updates.** The app looks for new releases on GitHub and shows when there is one. Choose Update…, and it downloads, checks and installs the new version and opens again. To have that done by itself, when none of the app's windows are open, turn on "Install updates automatically" in Settings → General. Homebrew leaves updates to the app; to use Homebrew anyway, run `brew upgrade --cask --greedy claude-profile-switcher`. Version 2.0.0 and older can't update themselves, so update those with that command or a new download.
 
 ## Getting started
 
 1. **Set up (once).** The window opens the first time you start the app. What you have in Claude now becomes your first profile. Your data is backed up first, one line is added to your shell startup files, and you sign in to Claude Code once more.
 2. **Add an account.** Menu bar icon → New Profile…, give it a name, and sign in to Claude Desktop, Claude Code or both.
-3. **Switch.** Click the icon in the menu bar and pick a profile. If Claude Desktop is open, it reopens with that profile. New terminal sessions use it too.
+3. **Switch.** Click the icon in the menu bar and pick a profile, or press ⌘1 to ⌘9 while the menu is open. If Claude Desktop is open, it reopens with that profile. New terminal sessions use it too.
 
 ## Features
 
@@ -50,17 +50,35 @@ Settings… in the menu opens a window with three panes: General, Profiles and T
 
 **Profiles.** The list shows which profile is active and whether you are signed in. Click ⓘ to change the name and color, sign in or out of each app, copy settings, or delete the profile (to the Trash). Copying settings brings MCP servers, plugins, skills and settings from another profile, never sign-ins or history, and warns when passwords or keys may come along.
 
-**Pin a folder to a profile.** In the Terminal pane, turn on profiles in Terminal (zsh, bash and fish), choose a profile and a folder. `claude` then always uses that profile there. The pin is a small file, so this does the same:
+**Open Claude Code with any profile.** Open Claude Code in the menu starts a session in a new terminal window with the profile and folder you choose. The active profile and Claude Desktop stay as they are. Works with Terminal and Ghostty; choose which in the Terminal pane. Ghostty asks you to allow it each time.
+
+**Pin a folder to a profile.** Under Pinned Folders in the Terminal pane, choose Add Folder. `claude` then always uses that profile in the folder and everything in it. The pin is a small file, so this does the same:
 
 ```bash
 echo "Work" > ~/repos/work-monorepo/.claude-profile
 ```
 
-In the General pane you can also get a notification when you use `claude` in a folder pinned to another profile than the one Claude Desktop uses.
+Pins that were made this way show up in the list after you have used `claude` there. In the General pane you can also get a notification when you use `claude` in a folder pinned to another profile than the one Claude Desktop uses.
+
+**From the command line.** Profiles in Terminal is on after setup, for zsh, bash and fish; the Terminal pane turns it off for each of them or altogether. Next to `claude` you also get `claude-profile`:
+
+| Command | What it does |
+|---|---|
+| `claude-profile list` | Shows the profiles, and which one is active |
+| `claude-profile current` | Shows which profile `claude` uses in this folder, and why |
+| `claude-profile run Work [arguments]` | Starts Claude Code with a profile, without switching |
+| `claude-profile use Work` | Switches, Claude Desktop included. The app asks first if Claude Desktop is open |
+| `claude-profile pin Work [folder]`, `unpin`, `pins` | Pins folders and shows the pins |
+
+`list`, `current` and `pins` take `--json` for use in scripts.
+
+**Keyboard shortcut.** Record one in the General pane to get the list of profiles by the pointer in any app. It is off until you do.
+
+**Usage.** For Pro, Max and Ultra accounts, the menu and ⓘ show how much of the 5-hour and weekly limits is used. The numbers come from the status line in the shared Claude setup below, so they need that setup and update only while you use Claude Code in a terminal. The time next to them says how old they are.
 
 **iCloud sync.** Keeps the names, colors and deletions of your profiles the same on all your Macs. Sign-ins never sync, and a profile deleted on another Mac is not removed here without asking.
 
-**Shared Claude setup (optional).** A bundled Claude Code setup you can install per profile: a `CLAUDE.md` operating model, four subagents (`code-scout`, `doc-researcher`, `implementer`, `verifier`) with the Karpathy coding principles built in, two skills (`claude-profiles` answers which account a session uses and helps when something doesn't work, `deliverable-production` writes polished documents), a status line, and a hook that pins subagent models. Add it under ⓘ in the list of profiles, or when creating a profile. Updating it updates every profile that uses it.
+**Shared Claude setup (optional).** A bundled Claude Code setup you can install per profile: a `CLAUDE.md` operating model, four subagents (`code-scout`, `doc-researcher`, `implementer`, `verifier`) with the Karpathy coding principles built in, two skills (`claude-profiles` answers which account a session uses and helps when something doesn't work, `deliverable-production` writes polished documents), a status line that also shows the profile, and a hook that pins subagent models. Add it under ⓘ in the list of profiles, or when creating a profile. Updating it updates every profile that uses it.
 - Your own skills, hooks and settings are kept, and `settings.json` is backed up first.
 - "No permission prompts" is a separate choice that is off by default.
 - The status line and the hook need [jq](https://jqlang.org) (`brew install jq`).
@@ -113,7 +131,7 @@ The published release triggers [`cask.yml`](.github/workflows/cask.yml), which u
 
 ```
 Sources/ClaudeProfileSwitcher/       app entry point (+ --doctor)
-Sources/ClaudeProfileDispatcher/     CLI profile dispatcher
+Sources/ClaudeProfileDispatcher/     claude and claude-profile in the terminal
 Sources/ClaudeProfileSwitcherCore/   models, services, UI
 Tests/                               XCTest suite
 SharedConfig/                        optional shared Claude setup, bundled into the app

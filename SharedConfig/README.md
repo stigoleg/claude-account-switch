@@ -51,7 +51,7 @@ verify.sh                  validate deployment + drift + hook behaviour
 settings-fragment.json     the only settings keys this setup owns (model is seeded, not owned)
 claude-shared/             the canonical configuration
 ├── CLAUDE.md              always-loaded operating model (kept short)
-├── statusline.sh          status line: model, effort, dir, branch, context, cost
+├── statusline.sh          status line: profile, model, effort, dir, branch, context, cost
 ├── hooks/
 │   └── pin-subagent-model.sh   PreToolUse (Agent|Task) model enforcement
 ├── agents/
@@ -111,6 +111,11 @@ Per profile, `install.sh`:
 
 Because CLAUDE.md, agents, and skills are symlinks, they cannot drift: editing
 the repo and running `install.sh` updates every profile at once.
+
+The status line shows the profile's name when there is more than one. It also
+saves the `rate_limits` that Claude Code gives it (Pro, Max and Ultra only) to
+`cli/.claude-profile-usage.json`, where the app reads them. The file has
+percentages and times, nothing about the account, and stays in the profile.
 
 ## Permissions (yolo mode)
 

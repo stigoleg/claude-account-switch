@@ -9,12 +9,15 @@ public struct AppUpdate: Equatable, Sendable {
     let archive: URL
 }
 
-/// Looks for new releases on GitHub and installs them when the user says so.
+/// Looks for new releases on GitHub. Installs them when the user says so, or by
+/// itself when the user has chosen that.
 @MainActor
 @Observable
 public final class UpdateService {
     public enum Activity: Equatable {
         case checking, downloading, installing
+        /// Installed by itself, but the app is in use.
+        case waitingToRestart(AppVersion)
     }
 
     /// Leaves out drafts and prereleases.
@@ -33,19 +36,42 @@ public final class UpdateService {
         didSet {
             guard checksAutomatically != oldValue else { return }
             settings?.set(checksAutomatically, forKey: Self.automaticKey)
-            if checksAutomatically { startAutomaticChecks() } else { automaticChecks?.cancel() }
+            if checksAutomatically { startAutomaticChecks() } else if !isReplacingApp { automaticChecks?.cancel() }
         }
     }
+
+    /// Off until the user turns it on.
+    public var installsAutomatically: Bool {
+        didSet {
+            guard installsAutomatically != oldValue else { return }
+            settings?.set(installsAutomatically, forKey: Self.installsKey)
+            if installsAutomatically, checksAutomatically { startAutomaticChecks() }
+        }
+    }
+    /// When this version replaced an earlier one. Nil when it was installed
+    /// in another way.
+    public let installedAt: Date?
+
+    /// Whether the app could restart without anyone noticing.
+    @ObservationIgnored var isIdle: () -> Bool = { false }
+    /// How long to wait before looking again whether the app is idle.
+    @ObservationIgnored var idleInterval = Duration.seconds(5 * 60)
 
     private let feed: URL
     private let installer: UpdateInstaller?
     /// Nil in the sandbox, which must not change the real app's settings.
     private let settings: UserDefaults?
     private var automaticChecks: Task<Void, Never>?
+    /// The last version that was installed without asking. Never tried twice:
+    /// one that can't start would restart the app over and over.
+    private var triedVersion: String?
     /// Replaced in tests, which must not quit.
     var restart: (URL) throws -> Void
 
     private static let automaticKey = "com.stigole.ClaudeProfileSwitcher.checksForUpdates"
+    private static let installsKey = "com.stigole.ClaudeProfileSwitcher.installsUpdates"
+    private static let triedKey = "com.stigole.ClaudeProfileSwitcher.triedUpdate"
+    private static let installedKey = "com.stigole.ClaudeProfileSwitcher.installedUpdate"
 
     init(
         feed: URL, currentVersion: AppVersion?, installer: UpdateInstaller?, settings: UserDefaults?,
@@ -57,6 +83,11 @@ public final class UpdateService {
         self.settings = settings
         self.restart = restart
         self.checksAutomatically = settings?.object(forKey: Self.automaticKey) as? Bool ?? true
+        self.installsAutomatically = settings?.bool(forKey: Self.installsKey) ?? false
+        self.triedVersion = settings?.string(forKey: Self.triedKey)
+        let installed = settings?.dictionary(forKey: Self.installedKey)
+        let isThisOne = currentVersion != nil && installed?["version"] as? String == currentVersion?.description
+        self.installedAt = isThisOne ? installed?["date"] as? Date : nil
         if checksAutomatically { startAutomaticChecks() }
     }
 
@@ -78,24 +109,52 @@ public final class UpdateService {
     public var statusText: String {
         if currentVersion == nil { return "It does not update itself." }
         if activity == .checking { return "Checking…" }
+        if case .waitingToRestart(let version) = activity {
+            return "Version \(version) is installed. It starts when you close this window."
+        }
         if let problem { return problem }
         if let available { return "Version \(available.version) is available." }
-        guard let lastChecked else { return "Not checked for updates yet." }
-        return "Up to date. Checked \(lastChecked.formatted(date: .abbreviated, time: .shortened))."
+        let installed = installedAt.map { " Installed \($0.formatted(date: .abbreviated, time: .omitted))." } ?? ""
+        guard let lastChecked else { return "Not checked for updates yet.\(installed)" }
+        return "Up to date. Checked \(lastChecked.formatted(date: .abbreviated, time: .shortened)).\(installed)"
     }
 
     // MARK: - Checking
 
+    /// From here on, the restart has to follow, whatever is changed in Settings.
+    private var isReplacingApp: Bool {
+        switch activity {
+        case .installing, .waitingToRestart: return true
+        case .checking, .downloading, nil: return false
+        }
+    }
+
     private func startAutomaticChecks() {
+        guard !isReplacingApp else { return }
         automaticChecks?.cancel()
         guard currentVersion != nil else { return }
         automaticChecks = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let answered = await self?.check(reportsProblems: false) else { return }
-                // Once a day, or again in an hour when the Mac was offline.
-                try? await Task.sleep(for: .seconds(answered ? 24 * 60 * 60 : 60 * 60))
+            var nextCheck = Date.now
+            while !Task.isCancelled, self?.checksAutomatically == true {
+                if nextCheck <= .now {
+                    guard let answered = await self?.check(reportsProblems: false) else { return }
+                    // Once a day, or again in an hour when the Mac was offline.
+                    nextCheck = Date(timeIntervalSinceNow: answered ? 24 * 60 * 60 : 60 * 60)
+                }
+                var wait = Duration.seconds(max(1, nextCheck.timeIntervalSinceNow))
+                if let self, self.shouldInstall {
+                    var isInUse = !self.isIdle()
+                    if !isInUse { isInUse = !(await self.install(automatically: true)) }
+                    if isInUse { wait = min(wait, self.idleInterval) }
+                }
+                try? await Task.sleep(for: wait)
             }
         }
+    }
+
+    private var shouldInstall: Bool {
+        guard installsAutomatically, let available else { return false }
+        return available.version.description != triedVersion
     }
 
     /// An automatic check that fails says nothing; being offline is normal.
@@ -110,6 +169,8 @@ public final class UpdateService {
             available = latest.version > currentVersion ? latest : nil
             problem = nil
             lastChecked = Date()
+            // It waits for the next check, which can be a day away.
+            if reportsProblems, checksAutomatically, shouldInstall { startAutomaticChecks() }
             return true
         } catch {
             if reportsProblems { problem = "Couldn’t check for updates. \(error.localizedDescription)" }
@@ -151,8 +212,12 @@ public final class UpdateService {
     // MARK: - Installing
 
     /// Downloads, checks and installs the update, and restarts the app.
-    public func install() async {
-        guard let update = available, let installer, activity == nil else { return }
+    public func install() async { await install(automatically: false) }
+
+    /// Returns false when it was put off because the app is in use.
+    @discardableResult
+    private func install(automatically: Bool) async -> Bool {
+        guard let update = available, let installer, activity == nil else { return true }
         problem = nil
         activity = .downloading
         defer { activity = nil }
@@ -162,11 +227,23 @@ public final class UpdateService {
             defer { try? FileManager.default.removeItem(at: archive) }
             try Self.checkStatus(response)
             try Task.checkCancellation()
+            if automatically {
+                // Someone may have opened a window during the download.
+                guard isIdle() else { return false }
+                triedVersion = update.version.description
+                settings?.set(triedVersion, forKey: Self.triedKey)
+            }
             activity = .installing
             try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
                 DispatchQueue.global(qos: .userInitiated).async {
                     done.resume(with: Result { try installer.install(archive: archive, version: update.version) })
                 }
+            }
+            settings?.set(["version": update.version.description, "date": Date()], forKey: Self.installedKey)
+            if automatically, !isIdle() {
+                activity = .waitingToRestart(update.version)
+                available = nil
+                while !isIdle() { try await Task.sleep(for: .seconds(2)) }
             }
             try restart(installer.appURL)
         } catch is CancellationError {
@@ -178,6 +255,7 @@ public final class UpdateService {
         } catch {
             problem = "Couldn’t install version \(update.version). \(error.localizedDescription)"
         }
+        return true
     }
 
     /// The new version can't start while this one holds the single-instance

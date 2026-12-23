@@ -29,8 +29,7 @@ public enum ProfileError: LocalizedError {
 public enum SignInError: LocalizedError, Equatable {
     case desktopNotInstalled
     case cliNotInstalled
-    case terminalAutomationDenied
-    case terminalLaunchFailed(String)
+    case terminalLaunchFailed(app: String, String)
     case timedOut
     case desktopQuitUnexpectedly
 
@@ -42,11 +41,8 @@ public enum SignInError: LocalizedError, Equatable {
         case .cliNotInstalled:
             return
                 "Claude Code wasn’t found on this Mac. Install it first (see code.claude.com/docs), or sign in to Claude Desktop only."
-        case .terminalAutomationDenied:
-            return
-                "macOS blocked the app from controlling Terminal. Allow it under System Settings → Privacy & Security → Automation, then retry."
-        case .terminalLaunchFailed(let reason):
-            return "Couldn’t open Terminal to sign in to Claude Code: \(reason)"
+        case .terminalLaunchFailed(let app, let reason):
+            return "Couldn’t start Claude Code in \(app). \(reason)"
         case .timedOut:
             return
                 "The sign-in to Claude Desktop was not completed in time. Try again when you’re ready."
@@ -93,7 +89,9 @@ public final class ProfileManager {
         desktopCanonicalPath: URL = ProfileStore.claudeDesktopPath,
         layout: (any ProfileLayoutServicing)? = nil,
         claudeCodeRunner: (any ClaudeCodeRunning)? = nil,
-        openCLILogin: CLILoginLauncher? = nil
+        openCLILogin: @escaping CLILoginLauncher = { _, _ in
+            throw SignInError.terminalLaunchFailed(app: "Terminal", "Sign in from the app.")
+        }
     ) {
         self.store = store
         self.symlinks = symlinks
@@ -114,7 +112,7 @@ public final class ProfileManager {
             store: store,
             canonicalDesktopPath: desktopCanonicalPath,
             claudeCodeRunner: runner)
-        self.openCLILogin = openCLILogin ?? Self.openTerminalForCLILogin
+        self.openCLILogin = openCLILogin
         self.cliCanonicalPath = cliCanonicalPath
         self.desktopCanonicalPath = desktopCanonicalPath
         self.layout =
@@ -785,6 +783,8 @@ public final class ProfileManager {
         if surfaces.contains(.cli) {
             try await claudeCodeRunner.logout(configDirectory: store.cliDirectory(profile))
             await credentials.invalidateCLIStatus(for: profile)
+            // The next account has its own limits.
+            PlanUsage.forget(cliDirectory: store.cliDirectory(profile))
         }
 
         store.appendLog("signout: \(surfaces) for \(profile.name)")
@@ -911,45 +911,6 @@ public final class ProfileManager {
         return summary
     }
 
-    /// Open a fresh Terminal window running the resolved `claude` binary.
-    /// Claude Code will detect the missing credentials and prompt for /login
-    /// on its own.
-    ///
-    /// Using the absolute path (instead of relying on the Terminal session's
-    /// PATH) makes "command not found" impossible. Failures — most notably the
-    /// user denying the Automation permission — are thrown, not logged.
-    private static func openTerminalForCLILogin(claudePath: URL, configDirectory: URL) async throws {
-        let script = cliLoginScript(claudePath: claudePath, configDirectory: configDirectory)
-        let result = await runOSAScript(script)
-        if let error = mapOSAScriptFailure(status: result.status, stderr: result.stderr) {
-            throw error
-        }
-    }
-
-    /// Pure helper (unit-tested): the AppleScript for the CLI login window.
-    /// The path is single-quoted for the shell, then escaped for the
-    /// AppleScript string literal.
-    static func cliLoginScript(claudePath: URL, configDirectory: URL? = nil) -> String {
-        let shellQuoted = "'" + claudePath.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        let configPrefix: String
-        if let configDirectory {
-            let quoted = "'" + configDirectory.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
-            configPrefix = "env CLAUDE_CONFIG_DIR=\(quoted) "
-        } else {
-            configPrefix = ""
-        }
-        let appleScriptEscaped =
-            (configPrefix + shellQuoted + " auth login")
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        return """
-            tell application "Terminal"
-                activate
-                do script "\(appleScriptEscaped)"
-            end tell
-            """
-    }
-
     /// Removes the unsafe legacy global keychain context. The migration UI
     /// invokes this only after the user has closed legacy Claude Code sessions.
     public func logoutLegacyGlobalCLI() async throws {
@@ -978,71 +939,6 @@ public final class ProfileManager {
         } catch {
             throw ProfileError.migrationConflict(
                 "Could not verify whether legacy Claude Code sessions are running: \(error.localizedDescription)")
-        }
-    }
-
-    /// Pure helper (unit-tested): map an osascript failure to a SignInError.
-    /// Returns nil for success. Error -1743 is "Not authorized to send Apple
-    /// events" — the user declined the Automation permission prompt.
-    static func mapOSAScriptFailure(status: Int32, stderr: String) -> SignInError? {
-        guard status != 0 else { return nil }
-        if stderr.contains("-1743")
-            || stderr.localizedCaseInsensitiveContains("not authorized")
-            || stderr.localizedCaseInsensitiveContains("not allowed to send")
-        {
-            return .terminalAutomationDenied
-        }
-        let trimmed = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        return .terminalLaunchFailed(trimmed.isEmpty ? "osascript exited with status \(status)" : trimmed)
-    }
-
-    /// Run an AppleScript via osascript off the main actor, capturing exit
-    /// status and stderr. The generous timeout leaves room for the one-time
-    /// macOS Automation permission prompt, which blocks the Apple event until
-    /// the user responds.
-    nonisolated private static func runOSAScript(
-        _ script: String,
-        timeout: TimeInterval = 60
-    ) async -> (status: Int32, stderr: String) {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let task = Process()
-                task.launchPath = "/usr/bin/osascript"
-                task.arguments = ["-e", script]
-                task.standardOutput = Pipe()
-                let errPipe = Pipe()
-                task.standardError = errPipe
-
-                var timedOut = false
-                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .background))
-                timer.schedule(deadline: .now() + timeout)
-                timer.setEventHandler {
-                    if task.isRunning {
-                        timedOut = true
-                        task.terminate()
-                    }
-                }
-                timer.resume()
-
-                do {
-                    try task.run()
-                } catch {
-                    timer.cancel()
-                    continuation.resume(returning: (-1, error.localizedDescription))
-                    return
-                }
-                let data = errPipe.fileHandleForReading.readDataToEndOfFile()
-                task.waitUntilExit()
-                timer.cancel()
-
-                let stderr = String(data: data, encoding: .utf8) ?? ""
-                if timedOut {
-                    continuation.resume(
-                        returning: (-1, "Timed out waiting for Terminal — check for a pending permission prompt."))
-                    return
-                }
-                continuation.resume(returning: (task.terminationStatus, stderr))
-            }
         }
     }
 }

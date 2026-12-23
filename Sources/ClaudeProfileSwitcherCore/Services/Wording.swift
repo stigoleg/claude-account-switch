@@ -7,5 +7,5 @@ func counted(_ count: Int, _ noun: String) -> String {
 
 extension URL {
     /// The path the way people write it: "~/Library/…".
-    var tildePath: String { (path as NSString).abbreviatingWithTildeInPath }
+    public var tildePath: String { (path as NSString).abbreviatingWithTildeInPath }
 }

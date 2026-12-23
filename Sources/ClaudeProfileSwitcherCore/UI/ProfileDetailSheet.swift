@@ -40,6 +40,19 @@ struct ProfileDetailSheet: View {
                 signIn("Claude Code", status.cli, installed: vm.surfaces.cli != .notInstalled, .cli)
             }
 
+            if let usage = vm.planUsage[profile.id] {
+                LabeledContent {
+                    VStack(alignment: .trailing) {
+                        if let limit = usage.fiveHour { limitText("5-hour limit", limit) }
+                        if let limit = usage.sevenDay { limitText("Weekly limit", limit) }
+                    }
+                } label: {
+                    Text("Usage")
+                    Text("As of \(PlanUsage.time(usage.readAt)), from Claude Code")
+                }
+                .help("Updates while you use Claude Code in a terminal")
+            }
+
             Section {
                 sharedSetup
                 LabeledContent("Copy settings from another profile") {
@@ -104,6 +117,10 @@ struct ProfileDetailSheet: View {
             Text(signInText(status, installed: installed))
         }
         .help(status.note ?? "")
+    }
+
+    private func limitText(_ name: String, _ limit: PlanUsage.Limit) -> some View {
+        Text("\(name) \(limit.percentText), resets \(PlanUsage.time(limit.resetsAt))")
     }
 
     private func signInText(_ status: SurfaceStatus, installed: Bool) -> String {

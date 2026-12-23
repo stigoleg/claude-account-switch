@@ -56,13 +56,11 @@ public struct ProfilesWindow: View {
             .messageAlerts(vm)
         }
         .messageAlerts(vm, isCovered: vm.sheet != nil)
-        .onAppear {
-            vm.profilesWindowVisible = true
-            vm.refreshForWindow()
-        }
-        .onDisappear {
-            vm.profilesWindowVisible = false
-        }
+        .background(
+            WindowTracker { isOpen in
+                vm.profilesWindowVisible = isOpen
+                if isOpen { vm.refreshForWindow() }
+            })
     }
 }
 

@@ -354,6 +354,113 @@ final class SignInStatusTests: XCTestCase {
         XCTAssertEqual(AlertText("").title, "")
     }
 
+    func testProfileListForTheShortcut() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, first) = try await makeViewModel(in: tmp)
+        let work = try vm.manager.createProfile(name: "Work")
+        vm.refreshFromDisk()
+        var menu = ProfileListMenu.make(vm)
+        XCTAssertEqual(menu.items.dropFirst().map(\.title), [first.name, "Work"])
+        XCTAssertEqual(menu.items.dropFirst().map(\.keyEquivalent), ["1", "2"])
+        XCTAssertEqual(menu.items.map(\.state), [.off, .on, .off])
+        XCTAssertTrue(menu.items[2].isEnabled)
+
+        // As a click does it, but without NSApp, which tests don't have.
+        let item = menu.items[2]
+        _ = try XCTUnwrap(item.target).perform(XCTUnwrap(item.action))
+        await eventually("switched") { vm.store.activeProfileID == work.id && !vm.isSwitching }
+
+        vm.isSwitching = true
+        menu = ProfileListMenu.make(vm)
+        XCTAssertFalse(menu.items[1].isEnabled)
+    }
+
+    func testOpenClaudeCodeRunsTheProfileWithoutSwitching() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, first) = try await makeViewModel(in: tmp)
+        let work = try vm.manager.createProfile(name: "Work")
+        let config = tmp.appendingPathComponent("config")
+        // As if Terminal support is on; there is no app bundle to copy it from.
+        let bin = config.appendingPathComponent("bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        FileManager.default.createFile(
+            atPath: bin.appendingPathComponent("claude-profile").path, contents: Data("#!/bin/sh".utf8),
+            attributes: [.posixPermissions: 0o755])
+
+        vm.openClaudeCode(with: work, in: tmp)
+        let commands = config.appendingPathComponent("commands")
+        var file: URL?
+        await eventually("the command") {
+            file = try? FileManager.default.contentsOfDirectory(at: commands, includingPropertiesForKeys: nil).first
+            return file != nil
+        }
+        let script = try String(contentsOf: XCTUnwrap(file), encoding: .utf8)
+        XCTAssertTrue(script.contains("cd -- '\(tmp.path)'"), script)
+        XCTAssertTrue(script.contains("'run' '\(work.id.uuidString)'"), script)
+        XCTAssertEqual(vm.store.activeProfileID, first.id)
+        XCTAssertNil(vm.lastError)
+    }
+
+    /// `claude-profile use` goes through the same question as the menu.
+    func testSwitchRequestsAreAnswered() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, first) = try await makeViewModel(in: tmp)
+        let work = try vm.manager.createProfile(name: "Work")
+        let folder = SwitchRequestFolder(configDirectory: tmp.appendingPathComponent("config"))
+        var questions = 0
+        var allows = false
+        vm.runAlert = { _ in
+            questions += 1
+            return allows ? .alertFirstButtonReturn : .alertSecondButtonReturn
+        }
+        func ask(_ id: UUID) async throws -> SwitchRequest.Answer? {
+            let request = SwitchRequest(profileID: id)
+            try folder.send(request)
+            var answer: SwitchRequest.Answer?
+            await eventually("an answer") {
+                answer = answer ?? folder.takeAnswer(to: request)
+                return answer != nil
+            }
+            return answer
+        }
+
+        var answer = try await ask(first.id)
+        XCTAssertEqual(answer?.outcome, .alreadyActive)
+        answer = try await ask(UUID())
+        XCTAssertEqual(answer?.outcome, .failed)
+
+        try await vm.manager.claudeApp.launchClaude()
+        answer = try await ask(work.id)
+        XCTAssertEqual(answer?.outcome, .declined)
+        XCTAssertEqual(vm.store.activeProfileID, first.id)
+
+        allows = true
+        answer = try await ask(work.id)
+        XCTAssertEqual(answer?.outcome, .switched)
+        XCTAssertEqual(vm.store.activeProfileID, work.id)
+        XCTAssertEqual(questions, 2)
+
+        // Came from another Mac and has no files here. Switching can't work, so
+        // Claude Desktop must not be closed for it.
+        let elsewhere = try vm.manager.createProfile(name: "Elsewhere")
+        try FileManager.default.removeItem(at: vm.store.desktopDirectory(elsewhere))
+        XCTAssertEqual(vm.localState(for: elsewhere), .setupRequired)
+        try await vm.manager.claudeApp.launchClaude()
+        answer = try await ask(elsewhere.id)
+        XCTAssertEqual(answer?.outcome, .failed)
+        XCTAssertEqual(answer?.message, "“Elsewhere” is not set up on this Mac yet.")
+        XCTAssertTrue(vm.manager.claudeApp.isClaudeRunning)
+        XCTAssertEqual(questions, 2)
+
+        vm.isSwitching = true
+        answer = try await ask(first.id)
+        XCTAssertEqual(answer?.outcome, .failed)
+        XCTAssertEqual(vm.store.activeProfileID, work.id)
+    }
+
     func testTerminalState() {
         func state(_ installed: [Bool], helperWorks: Bool) -> TerminalState {
             TerminalState(
@@ -365,6 +472,11 @@ final class SignInStatusTests: XCTestCase {
         XCTAssertEqual(state([true, true, true], helperWorks: true), .on)
         XCTAssertEqual(state([true, true, true], helperWorks: false), .needsRepair)
         XCTAssertEqual(state([true, false, false], helperWorks: true), .needsRepair)
+        let leftOut = [
+            CLIIntegrationStatus(shell: .zsh, installed: true),
+            CLIIntegrationStatus(shell: .fish, installed: false, wanted: false),
+        ]
+        XCTAssertEqual(TerminalState(shells: leftOut, helperWorks: true), .on)
     }
 
     func testPinningAFolder() async throws {
@@ -378,7 +490,30 @@ final class SignInStatusTests: XCTestCase {
         vm.pinFolder(folder, to: profile)
         let file = folder.appendingPathComponent(".claude-profile")
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "\(profile.name)\n")
-        XCTAssertNotNil(vm.pinResult)
+        let pin = try XCTUnwrap(vm.pinnedFolders.first)
+        XCTAssertEqual(pin.folder.path, folder.path)
+        XCTAssertEqual(vm.profile(for: pin)?.id, profile.id)
+
+        // Changing it in the list doesn't ask; that is what was clicked.
+        let work = try vm.manager.createProfile(name: "Work")
+        vm.runAlert = { _ in
+            XCTFail("no question")
+            return .alertSecondButtonReturn
+        }
+        vm.pinFolder(folder, to: work)
+        XCTAssertEqual(vm.pinnedFolders.map(\.value), ["Work"])
+        vm.unpin(vm.pinnedFolders[0])
+        XCTAssertEqual(vm.pinnedFolders, [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+
+        // A note stays, and with it an empty first line, which hides the pin above.
+        try "Work\n".write(to: tmp.appendingPathComponent(".claude-profile"), atomically: true, encoding: .utf8)
+        vm.pinFolder(folder, to: profile)
+        try "\(profile.name)\n# billing\n".write(to: file, atomically: true, encoding: .utf8)
+        vm.profilesWindowVisible = true
+        vm.unpin(vm.pinnedFolders[0])
+        XCTAssertTrue(vm.notice?.contains("was kept") == true, vm.notice ?? "nothing")
+        XCTAssertEqual(vm.pinnedFolders, [])
 
         try "Old\n# why: billing\n".write(to: file, atomically: true, encoding: .utf8)
         XCTAssertEqual(try FolderPin.read(in: folder), "Old")

@@ -1,6 +1,6 @@
 ---
 name: claude-profiles
-description: "Explains and troubleshoots Claude Profile Switcher, the macOS app that keeps several Claude accounts apart. Use when the user asks which Claude account or profile this session uses, wants a project folder to always use a certain profile (.claude-profile), gets an error such as \"No Claude profile is active\" or \"does not match a configured profile\", or says that switching profiles, signing in or the claude command does not work."
+description: "Explains and troubleshoots Claude Profile Switcher, the macOS app that keeps several Claude accounts apart. Use when the user asks which Claude account or profile this session uses, wants a project folder to always use a certain profile (.claude-profile), wants to start one session with another profile, asks about the claude-profile command, gets an error such as \"No Claude profile is active\" or \"does not match a configured profile\", or says that switching profiles, signing in or the claude command does not work."
 ---
 
 # Claude profiles
@@ -9,51 +9,63 @@ Claude Profile Switcher gives each Claude account its own profile with separate
 settings, history and sign-in. In the terminal, `claude` starts through the
 app, which picks the profile and sets `CLAUDE_CONFIG_DIR` for the session.
 
+The app also installs `claude-profile`. If it is not on the `PATH`, use
+`~/.config/claude-profile-switcher/bin/claude-profile`. Versions up to 2.0.0 do
+not have it; suggest updating the app.
+
 ## Limits
 
 - **Never read credentials**: `.credentials.json`, `config.json`, cookies or
   the keychain. No question here needs them.
-- **Never edit the app's own files**: `profiles.json`, `dispatcher.json`,
-  `operation-journal.json`, or anything under `profiles/`. Reading
-  `dispatcher.json` is fine. A wrong edit can leave the user without access to
-  their profiles.
-- **You cannot switch the active profile.** That quits Claude Desktop, so the
-  user does it from the app's menu bar icon.
+- **Never edit the app's own files**: anything in
+  `~/.config/claude-profile-switcher/` or `ClaudeProfileSwitcher/`. A wrong edit
+  can leave the user without access to their profiles.
+- **Do not switch the active profile.** `claude-profile use` closes Claude
+  Desktop, and with it this session if it runs there. Tell the user to run it,
+  or to click the app's menu bar icon.
 
 ## Which profile is this session using?
 
 1. Run `echo "$CLAUDE_CONFIG_DIR"`. A path that ends in `profiles/<ID>/cli`
    belongs to the profile with that ID. Empty means that this session was not
    started through the app.
-2. Look the ID up in `~/.config/claude-profile-switcher/dispatcher.json`. Each
-   entry in `profiles` has an `id`, a `name`, `aliases` and a `cliPath`.
-3. Explain why it was chosen. The first match wins:
-   1. The nearest `.claude-profile` in the current folder or a parent folder.
-   2. For a `claude` started inside another Claude session: that session's
-      profile.
-   3. The active profile, `activeProfileID` in the same file.
+2. Find the ID in `claude-profile list --json` to get the name.
 
-Answer with the profile's name and the reason, not the ID.
+Answer with the name, not the ID. A session keeps its profile until it ends:
+switching or pinning affects new sessions only.
 
-A session keeps its profile until it ends. Switching in the app or changing
-`.claude-profile` affects new sessions only.
+## Which profile will `claude` use here, and why?
+
+Run `claude-profile current`. The first of these that applies decides:
+
+1. A profile chosen with `claude-profile run`, for that session and any
+   `claude` started inside it.
+2. The nearest `.claude-profile` in the current folder or a parent folder.
+3. For a `claude` started inside another Claude session: that session's profile.
+4. The active profile.
+
+To start one session with another profile without switching, the user runs
+`claude-profile run "<name>"` in a new terminal window.
 
 ## Pin a folder to a profile
 
 A `.claude-profile` file with a profile name on the first line decides the
 profile for that folder and everything below it. The user can also do this in
-the app: Settings → Terminal → Pin a Folder to a Profile.
+the app: Settings → Terminal → Pinned Folders.
 
-1. Get the exact names from `dispatcher.json`. Ask which one if it is unclear.
-2. Tell the user if the folder or a parent already has a `.claude-profile`, and
-   ask before replacing it.
-3. Write the name to `.claude-profile` in the project's top folder.
+1. Get the names from `claude-profile list`. Ask which one if it is unclear.
+2. Look for a `.claude-profile` file in the folder and its parent folders. If
+   there is one, tell the user which profile it names and ask before changing
+   it. Do not rely on `claude-profile current` for this: it says nothing about
+   pins in a session that was started with `claude-profile run`.
+3. Run `claude-profile pin "<name>" <folder>` for the project's top folder.
 4. In a Git repository, suggest adding the file to `.git/info/exclude`: profile
    names are personal, and a colleague's `claude` stops with an error if it
    uses the app and the name does not exist there.
 
-Renaming a profile in the app is safe; the old name keeps working. To unpin,
-delete the file.
+`claude-profile pins` lists the pinned folders, and `claude-profile unpin
+<folder>` removes a pin. Renaming a profile in the app is safe; the old name
+keeps working.
 
 ## When something does not work
 

@@ -1,6 +1,6 @@
 #!/bin/bash
-# Status line: active model (and effort level, when reported) first, then
-# directory, branch, context usage and cost.
+# Status line: the profile (with more than one), the active model (and effort
+# level, when reported), then directory, branch, context usage and cost.
 # Input fields verified against code.claude.com/docs/en/statusline.
 
 set -uo pipefail
@@ -13,10 +13,37 @@ PCT=$(printf '%s' "$input"   | jq -r '.context_window.used_percentage // empty' 
 COST=$(printf '%s' "$input"  | jq -r '.cost.total_cost_usd // empty')
 EFFORT=$(printf '%s' "$input" | jq -r '.effort.level // empty' 2>/dev/null)
 
+# Claude Profile Switcher starts each profile with its own folder.
+PROFILE=""
+if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+  PROFILE=$(jq -r --arg dir "$CLAUDE_CONFIG_DIR" \
+    'select((.profiles | length) > 1) | .profiles[] | select(.cliPath == $dir) | .name' \
+    "$HOME/.config/claude-profile-switcher/dispatcher.json" 2>/dev/null | tr -d '\\')
+
+  # The app shows how much of the plan's limits is used. Only Claude Code knows,
+  # and it tells status lines. A session that was idle for a while repeats its
+  # old values; those must not replace what another session saved since.
+  LIMITS=$(printf '%s' "$input" | jq -c '.rate_limits // empty' 2>/dev/null)
+  if [ -n "$LIMITS" ]; then
+    USAGE="$CLAUDE_CONFIG_DIR/.claude-profile-usage.json"
+    SESSION=$(printf '%s' "$input" | jq -r '.session_id // empty' 2>/dev/null | tr -cd 'A-Za-z0-9-')
+    LAST="${TMPDIR:+${SESSION:+$TMPDIR/claude-profile-usage-$SESSION}}"
+    if [ -z "$LAST" ] || [ "$LIMITS" != "$(cat "$LAST" 2>/dev/null)" ] ||
+      [ "$LIMITS" = "$(jq -c '.rate_limits' "$USAGE" 2>/dev/null)" ]; then
+      # Written in one go, so the app never sees half a file.
+      if TMP=$(mktemp "$USAGE.XXXXXX" 2>/dev/null); then
+        printf '{"read_at":%s,"rate_limits":%s}\n' "$(date +%s)" "$LIMITS" > "$TMP" && mv -f "$TMP" "$USAGE"
+      fi
+      [ -n "$LAST" ] && printf '%s\n' "$LIMITS" > "$LAST"
+    fi
+  fi
+fi
+
 DIM=$'\033[2m'; RESET=$'\033[0m'
 BOLD=$'\033[1m'; ORANGE=$'\033[38;5;209m'; BLUE=$'\033[38;5;75m'
 
 parts="${BOLD}${BLUE}${MODEL}${RESET}"
+[ -n "$PROFILE" ] && parts="${BOLD}${PROFILE}${RESET} ${DIM}·${RESET} $parts"
 [ -n "${EFFORT:-}" ] && parts="$parts ${DIM}${EFFORT}${RESET}"
 
 if [ -n "$DIR" ]; then

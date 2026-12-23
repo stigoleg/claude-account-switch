@@ -39,7 +39,7 @@ public struct DiagnosticsView: View {
         .formStyle(.grouped)
         .safeAreaInset(edge: .bottom, spacing: 0) { buttons }
         .frame(minWidth: 600, maxWidth: 600, minHeight: 420, maxHeight: .infinity)
-        .onAppear { vm.runDiagnostics() }
+        .background(WindowTracker { isOpen in if isOpen { vm.runDiagnostics() } })
     }
 
     private var buttons: some View {

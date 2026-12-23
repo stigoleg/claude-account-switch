@@ -92,6 +92,7 @@ struct ProfileRow: View {
         if !needsLocalSetup {
             Button("Switch to “\(profile.name)”") { vm.requestSwitch(to: profile) }
                 .disabled(isActive || vm.isSwitching)
+            OpenClaudeCodeMenu(vm: vm, profile: profile)
             Button("Sign In…") { vm.sheet = .signIn(profile) }
                 .disabled(vm.isSwitching)
             Divider()
@@ -111,7 +112,7 @@ struct ProfileRow: View {
             waiting(text, button: "Cancel") { vm.cancelSignIn() }
         } else if vm.isWaitingForTerminalSignIn(profile) {
             waiting(
-                "Complete the sign-in in the Terminal window. This updates when you are done.", button: "Stop Waiting"
+                "Complete the sign-in in the terminal window. This updates when you are done.", button: "Stop Waiting"
             ) { vm.stopWaitingForTerminalSignIn(profile) }
         }
         if let failure = vm.signInFailure, failure.profileID == profile.id {
