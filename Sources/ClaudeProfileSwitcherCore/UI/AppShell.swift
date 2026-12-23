@@ -6,7 +6,7 @@ import SwiftUI
 /// can't be opened or closed by the app, and an app with SwiftUI scenes opens
 /// one of them at launch, wanted or not.
 @MainActor
-public final class AppShell: NSObject, NSApplicationDelegate {
+public final class AppShell: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let vm: AppViewModel
     private let opensWindowAtLaunch: Bool
     private var switcher: SwitcherController?
@@ -23,6 +23,7 @@ public final class AppShell: NSObject, NSApplicationDelegate {
         self.switcher = switcher
         vm.openWindow = { [weak self] in self?.openWindow() }
         vm.openSwitcher = { [weak switcher] in switcher?.openInTheMiddle() }
+        vm.closeSwitcher = { [weak switcher] in switcher?.close() }
         if opensWindowAtLaunch { vm.showWindow() }
     }
 
@@ -31,6 +32,16 @@ public final class AppShell: NSObject, NSApplicationDelegate {
         vm.showWindow()
         return false
     }
+
+    /// Setup moves Claude's folders with Claude Desktop closed. It is over in a
+    /// moment, and shows in the window how far it is.
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard vm.isSettingUp else { return .terminateNow }
+        vm.showWindow()
+        return .terminateCancel
+    }
+
+    public func windowShouldClose(_ sender: NSWindow) -> Bool { !vm.isSettingUp }
 
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
@@ -78,6 +89,7 @@ public final class AppShell: NSObject, NSApplicationDelegate {
         if self.window == nil {
             self.window = Self.makeWindow(vm)
             self.window?.setFrameAutosaveName("main")
+            self.window?.delegate = self
         }
         guard let window else { return }
         if window.isMiniaturized { window.deminiaturize(nil) }

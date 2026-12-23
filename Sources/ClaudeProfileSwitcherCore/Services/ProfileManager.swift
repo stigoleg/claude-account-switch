@@ -241,7 +241,7 @@ public final class ProfileManager {
         if let profile = store.profiles.first(where: { $0.id == store.disabledProfileID }) { return .turnOn(profile) }
         if store.activeProfile == nil { return .adopt }
         throw ProfileError.migrationConflict(
-            "Claude’s folders are not in a state that setup can work with. Open Diagnose & Repair from the menu bar."
+            "Claude’s folders are not in a state that setup can work with. Open Diagnose & Repair in Settings."
         )
     }
 

@@ -51,7 +51,7 @@ To start one session with another profile without switching, the user runs
 
 A `.claude-profile` file with a profile name on the first line decides the
 profile for that folder and everything below it. The user can also do this in
-the app: Settings → Terminal → Pinned Folders.
+the app: the profile’s page → Folders → Pin a Folder….
 
 1. Get the names from `claude-profile list`. Ask which one if it is unclear.
 2. Look for a `.claude-profile` file in the folder and its parent folders. If
@@ -86,7 +86,7 @@ paths, so do not send it anywhere.
 
 How to fix a finding:
 
-- **In the app** (recommended): menu bar icon → Diagnose & Repair. It has a
+- **In the app** (recommended): Settings → Diagnose & Repair. It has a
   button for each finding it can repair and explains what will happen.
 - **From here**: `--doctor --fix` applies the safe repairs only. Run it **only
   when the user asks for it**, and tell them first that the app must be quit.

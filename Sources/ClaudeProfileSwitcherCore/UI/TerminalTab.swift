@@ -71,14 +71,18 @@ struct TerminalTab: View {
                 }
             }
 
-            let lost = vm.pinnedFolders.filter { vm.profile(for: $0) == nil }
+            // The rest are on the page of their profile.
+            let lost = vm.pinnedFolders.filter { vm.profile(for: $0).map(vm.showsPins) != true }
             if !lost.isEmpty {
                 Section {
                     ForEach(lost, content: pinned)
                 } header: {
-                    Text("Folders Without a Profile")
+                    Text("Pinned Folders")
                 } footer: {
-                    footnote("These are pinned to a profile that doesn’t exist, so `claude` can’t start there.")
+                    footnote(
+                        vm.layoutHealth == .healthy
+                            ? "The profile doesn’t exist or isn’t set up on this Mac, so `claude` can’t start in these."
+                            : "Not used until profiles are on again.")
                 }
             }
         }

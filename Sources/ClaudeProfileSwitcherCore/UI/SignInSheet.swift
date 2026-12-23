@@ -6,6 +6,7 @@ struct SignInSheet: View {
     @Bindable var vm: AppViewModel
     let profile: Profile
     @State private var copied = false
+    @Environment(\.theme) private var theme
 
     private static let installCommand = "curl -fsSL https://claude.ai/install.sh | bash"
 
@@ -27,6 +28,7 @@ struct SignInSheet: View {
                         .accessibilityLabel("Sign in to Claude Desktop")
                 } else {
                     Link("Download…", destination: URL(string: "https://claude.ai/download")!)
+                        .foregroundStyle(theme.tint.color)
                 }
             }
             row(
@@ -77,7 +79,7 @@ struct SignInSheet: View {
         HStack(spacing: 12) {
             Image(systemName: symbol)
                 .font(.title2)
-                .foregroundStyle(.tint)
+                .foregroundStyle(theme.tint.color)
                 .frame(width: 28)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {

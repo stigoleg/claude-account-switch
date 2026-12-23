@@ -81,7 +81,7 @@ links to it.
 Requires `jq`. Safe to run repeatedly.
 
 App users do not need the repository: Claude Profile Switcher bundles this
-directory and installs it natively per profile (Settings → Profiles → ⓘ →
+directory and installs it natively per profile (the profile’s page →
 Shared Claude setup, or when creating a profile), with the same yolo opt-in,
 there called "No permission prompts". The app writes `.version` into `~/.config/claude-shared` to detect
 updates and local edits; `verify.sh` ignores it. A copy without `.version` that

@@ -159,7 +159,7 @@ private struct SwitcherRow: View {
         }
         .buttonStyle(FrameButtonStyle(isSelected: isSelected))
         .disabled(!isActive && !vm.canSwitch(to: profile))
-        .onHover { if $0 { model.select(profile.id) } }
+        .onContinuousHover { if case .active = $0 { model.hover(profile.id) } }
         .contextMenu { OpenClaudeCodeMenu(vm: vm, profile: profile) }
         .help(isActive ? "" : "Switch to \(profile.name)")
         .accessibilityElement(children: .ignore)
@@ -207,6 +207,7 @@ private struct SearchField: View {
                 prompt: Text("Switch to…").foregroundStyle(theme.onFrameSecondary.color)
             )
             .textFieldStyle(.plain)
+            .accessibilityLabel("Search profiles")
             .foregroundStyle(theme.onFrame.color)
         }
         .font(.friendly(.title3, .medium))

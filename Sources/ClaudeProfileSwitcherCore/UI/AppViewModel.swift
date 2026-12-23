@@ -39,6 +39,7 @@ public final class AppViewModel {
     /// Provided by `AppShell`, which has the window and the panel.
     var openWindow: (() -> Void)?
     var openSwitcher: (() -> Void)?
+    var closeSwitcher: (() -> Void)?
     /// The one sheet on the window; setup fills it. Setting another replaces it, so a
     /// follow-up never opens on top of the sheet that led to it.
     public var sheet: WindowSheet?
@@ -435,6 +436,8 @@ public final class AppViewModel {
         alert.messageText = text.title
         alert.informativeText = text.detail
         alert.alertStyle = style
+        // The panel is above everything, also above an alert.
+        closeSwitcher?()
         _ = runAlert(alert)
     }
 
@@ -446,6 +449,7 @@ public final class AppViewModel {
         alert.alertStyle = .warning
         alert.addButton(withTitle: button)
         alert.addButton(withTitle: "Cancel")
+        closeSwitcher?()
         return runAlert(alert) == .alertFirstButtonReturn
     }
 
@@ -467,8 +471,13 @@ public final class AppViewModel {
     }
     private var chosenSetupColor: String?
 
+    var isSettingUp: Bool { sheet == .setup && isSwitching }
+
     public func performSetup(profileName: String) {
         setupError = nil
+        // The suggestion is another one as soon as the profile has this one.
+        let color = setupColor
+        setupColor = color
         let desktopWasOpen = manager.claudeApp.isClaudeRunning
         if desktopWasOpen {
             guard
@@ -483,7 +492,7 @@ public final class AppViewModel {
                 if desktopWasOpen {
                     guard await manager.claudeApp.quitClaude() else { throw ProfileLayoutError.desktopStillRunning }
                 }
-                try await manager.runFirstRunMigrationAsync(profileName: profileName, colorHex: setupColor)
+                try await manager.runFirstRunMigrationAsync(profileName: profileName, colorHex: color)
             } catch {
                 setupError = error.localizedDescription
                 // Desktop must not write into folders that still need repair.
@@ -611,14 +620,19 @@ public final class AppViewModel {
 
     public func showWindow(_ page: WindowPage? = nil, sheet: WindowSheet? = nil) {
         if let page { self.page = page }
-        // Never in place of a sheet that is in use.
-        if let sheet { self.sheet = sheet }
+        // Never in place of one that is in use, such as a half-filled form.
+        if let sheet, self.sheet == nil || self.sheet == .setup && !isSettingUp { self.sheet = sheet }
         openWindow?()
         NSApplication.shared.activate(ignoringOtherApps: true)
     }
 
     func canSwitch(to profile: Profile) -> Bool {
         !isSwitching && layoutHealth == .healthy && localState(for: profile) != .setupRequired
+    }
+
+    /// Its page has the pinned folders only then.
+    func showsPins(of profile: Profile) -> Bool {
+        layoutHealth == .healthy && localState(for: profile) != .setupRequired
     }
 
     /// Below the name in menus. A missing sign-in matters more than usage.
@@ -659,8 +673,9 @@ public final class AppViewModel {
             // An alert that is opened from the main queue would hold up
             // everything else that waits there.
             RunLoop.main.perform(inModes: [.default]) { [weak self] in
+                guard let self else { return }
                 MainActor.assumeIsolated {
-                    self?.carryOut(request) { answer in try? folder.answer(request, answer) }
+                    self.carryOut(request) { answer in try? folder.answer(request, answer) }
                 }
             }
         }
@@ -767,6 +782,8 @@ public final class AppViewModel {
         // rather than a competing flow racing for the same credential files.
         guard signInTask == nil, !isSwitching else { return reportBusy() }
         isSwitching = true
+        // Its page has the instructions, Cancel and what went wrong.
+        page = .profile(profile.id)
         signingInProfileID = profile.id
         signInPhase = nil
         signInStartedAt = Date()
