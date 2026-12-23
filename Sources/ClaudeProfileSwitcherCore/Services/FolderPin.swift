@@ -87,10 +87,10 @@ public struct PinnedFolders: Sendable {
         for pin in remembered() {
             do {
                 if let value = try FolderPin.read(in: pin.folder) {
-                    if value != pin.value { try? remember(pin.folder, value) }
+                    if value != pin.value { try? refresh(pin.folder) }
                     current.append(PinnedFolder(folder: pin.folder, value: value))
                 } else if FileManager.default.fileExists(atPath: pin.folder.path) {
-                    try? forget(pin.folder)
+                    try? refresh(pin.folder)
                 } else {
                     current.append(PinnedFolder(folder: pin.folder, value: pin.value, isMissing: true))
                 }
@@ -109,21 +109,38 @@ public struct PinnedFolders: Sendable {
 
     public func unpin(_ folder: URL) throws {
         try FolderPin.remove(in: folder)
-        try forget(folder)
+        try update { $0[folder.standardizedFileURL.path] = nil }
     }
 
     /// Adds a pin that was made outside the app. Does nothing for a known one.
     public func remember(_ folder: URL, _ value: String) throws {
-        var known = load()
-        guard known[folder.standardizedFileURL.path] != value else { return }
-        known[folder.standardizedFileURL.path] = value
-        try save(known)
+        try update { $0[folder.standardizedFileURL.path] = value }
     }
 
-    private func forget(_ folder: URL) throws {
-        var known = load()
-        guard known.removeValue(forKey: folder.standardizedFileURL.path) != nil else { return }
-        try save(known)
+    /// Reads the file again under the lock: the folder may have been pinned
+    /// since it was looked at.
+    private func refresh(_ folder: URL) throws {
+        try update { $0[folder.standardizedFileURL.path] = try FolderPin.read(in: folder) }
+    }
+
+    /// The app and every `claude` that starts share the list, so only one at a
+    /// time may read and save it. The lock is on the directory, because saving
+    /// replaces the file, and closing the directory releases it.
+    private func update(_ change: (inout [String: String]) throws -> Void) throws {
+        let directory = file.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let descriptor = open(directory.path, O_RDONLY | O_CLOEXEC)
+        defer { if descriptor >= 0 { close(descriptor) } }
+        // A process that hangs with the lock must not keep `claude` from starting.
+        let deadline = Date().addingTimeInterval(2)
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0, errno == EWOULDBLOCK || errno == EINTR, Date() < deadline {
+            usleep(2_000)
+        }
+
+        let before = load()
+        var known = before
+        try change(&known)
+        if known != before { try save(known) }
     }
 
     private func load() -> [String: String] {
@@ -131,8 +148,6 @@ public struct PinnedFolders: Sendable {
     }
 
     private func save(_ known: [String: String]) throws {
-        try FileManager.default.createDirectory(
-            at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         try encoder.encode(known).write(to: file, options: .atomic)
