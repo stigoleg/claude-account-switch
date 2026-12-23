@@ -42,7 +42,7 @@ struct NewProfileSheet: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
         }
-        .themed(hex)
+        .themed(vm.palette(for: hex))
         .onAppear { nameFocused = true }
     }
 

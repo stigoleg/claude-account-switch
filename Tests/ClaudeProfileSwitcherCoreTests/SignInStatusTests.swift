@@ -370,6 +370,68 @@ final class SignInStatusTests: XCTestCase {
         XCTAssertEqual(vm.sheet, .update)
     }
 
+    func testAThemeKeepsItsColorsWhenYouSwitch() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, first) = try await makeViewModel(in: tmp)
+        try vm.createProfile(named: "Work", colorHex: "#654321")
+        let work = try XCTUnwrap(vm.store.profiles.last)
+        XCTAssertEqual(vm.theme, .profile, "nothing changes by itself")
+        XCTAssertEqual(vm.framePalette, ThemePalette(first.colorHex))
+        XCTAssertEqual(vm.palette(for: work.colorHex), ThemePalette("#654321"))
+
+        vm.theme = .ocean
+        XCTAssertEqual(vm.framePalette, AppTheme.ocean.palette)
+        XCTAssertEqual(vm.palette(for: work.colorHex), AppTheme.ocean.palette)
+        await vm.switchTo(work)?.value
+        XCTAssertEqual(vm.framePalette, AppTheme.ocean.palette)
+        XCTAssertEqual(vm.store.profiles.last?.colorHex, "#654321", "profiles keep their own")
+
+        // Setup shows the color someone is choosing.
+        vm.sheet = .setup
+        XCTAssertEqual(vm.framePalette, ThemePalette(vm.frameHex))
+        vm.sheet = nil
+        vm.theme = .profile
+        XCTAssertEqual(vm.framePalette, ThemePalette("#654321"))
+    }
+
+    func testUsageOfEachProfileIsShown() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, first) = try await makeViewModel(in: tmp)
+        try vm.createProfile(named: "Work", colorHex: "#654321")
+        let work = try XCTUnwrap(vm.store.profiles.last)
+        XCTAssertNil(vm.tokenUsage[first.id], "counted only when someone looks")
+        let now = Date()
+        for (profile, tokens) in [(first, 1_000), (work, 2_000)] {
+            let cli = vm.store.cliDirectory(profile)
+            let history = cli.appendingPathComponent("projects/p", isDirectory: true)
+            try FileManager.default.createDirectory(at: history, withIntermediateDirectories: true)
+            let time = now.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true))
+            try """
+            {"type":"assistant","timestamp":"\(time)","message":{"id":"m","usage":{"output_tokens":\(tokens)}}}
+
+            """.write(to: history.appendingPathComponent("s.jsonl"), atomically: true, encoding: .utf8)
+            try """
+            {"read_at":\(now.timeIntervalSince1970),"rate_limits":{"five_hour":{"used_percentage":62.6,\
+            "resets_at":\(now.timeIntervalSince1970 + 3600)}}}
+            """.write(to: cli.appendingPathComponent(PlanUsage.filename), atomically: true, encoding: .utf8)
+            try "{}".write(to: cli.appendingPathComponent(".credentials.json"), atomically: true, encoding: .utf8)
+            let desktop =
+                profile.id == first.id ? vm.manager.desktopCanonicalPath : vm.store.desktopDirectory(profile)
+            try #"{"oauth:tokenCache":"x"}"#.write(
+                to: desktop.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        }
+        vm.refreshLoginStatuses()
+        await vm.refreshUsage()
+        XCTAssertEqual(vm.tokenUsage[first.id]?.lastSevenDays.total, 1_000)
+        XCTAssertEqual(vm.tokenUsage[work.id]?.lastSevenDays.total, 2_000)
+        XCTAssertEqual(vm.planUsage[first.id]?.fiveHour?.leftText, "37%")
+        XCTAssertNil(vm.menuNote(for: first), "the active one has it below the list")
+        XCTAssertEqual(vm.menuNote(for: work)?.hasPrefix("37% left ("), true, vm.menuNote(for: work) ?? "nothing")
+        XCTAssertEqual(vm.missingLimits(for: first), .needsSetup)
+    }
+
     func testAFailedSwitchKeepsThePageAndTheFrame() async throws {
         let (tmp, cleanup) = try TestSupport.makeTempDirectory()
         defer { cleanup() }
@@ -611,6 +673,18 @@ final class SignInStatusTests: XCTestCase {
         XCTAssertNil(place(CGRect(x: 0, y: -11, width: 73, height: 22)))
         XCTAssertEqual(place(hidden, CGPoint(x: 1000, y: 981)), CGPoint(x: 980, y: 943))
         XCTAssertNil(place(hidden, CGPoint(x: 1000, y: 400)), "not in a menu bar")
+
+        // The part of a small screen that apps can use.
+        let small = (
+            frame: CGRect(x: 0, y: 0, width: 1280, height: 800), visible: CGRect(x: 0, y: 70, width: 1280, height: 705)
+        )
+        func top(_ y: CGFloat, height: CGFloat) -> CGFloat {
+            SwitcherController.fit(CGPoint(x: 460, y: y), height: height, screens: [small]).y
+        }
+        XCTAssertEqual(top(606, height: 470), 606, "stays where it is when there is room")
+        XCTAssertEqual(top(606, height: 600), 678, "moves up when there isn't")
+        XCTAssertEqual(top(606, height: 900), 770, "but never over the menu bar")
+        XCTAssertEqual(top(770, height: 900), 770)
     }
 
     func testPanelUnderstandsTheKeyboard() throws {

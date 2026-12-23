@@ -99,6 +99,10 @@ public final class AppViewModel {
         }
     }
 
+    var theme: AppTheme {
+        didSet { if savesSettings { theme.save(in: .standard) } }
+    }
+
     private static let syncEnabledKey = "com.stigole.ClaudeProfileSwitcher.iCloudSyncEnabled"
     private static let desktopHintsKey = "com.stigole.ClaudeProfileSwitcher.desktopHintsEnabled"
 
@@ -118,16 +122,40 @@ public final class AppViewModel {
     public private(set) var layoutHealth = LayoutHealth.healthy
     public private(set) var latestBackup: MigrationBackup?
     public private(set) var planUsage: [UUID: PlanUsage] = [:]
+    /// Empty until the first count is done, which can take a few seconds.
+    public private(set) var tokenUsage: [UUID: TokenUsage] = [:]
+    private let tokenCounter = TokenCounter()
 
     public func refreshFromDisk() {
         let health = manager.layoutHealth
         if health != layoutHealth { layoutHealth = health }
         let backup = manager.layout.availableBackups().first
         if backup != latestBackup { latestBackup = backup }
+        refreshLimits()
+    }
+
+    private func refreshLimits() {
         let usage = store.profiles.reduce(into: [:]) {
             $0[$1.id] = PlanUsage.read(cliDirectory: store.cliDirectory($1))
         }
         if usage != planUsage { planUsage = usage }
+    }
+
+    /// Only while someone looks: there can be gigabytes of history the first time.
+    func refreshUsage() async {
+        refreshLimits()
+        let folders = store.profiles.map { ($0.id, store.cliDirectory($0)) }
+        let counted = await tokenCounter.count(in: folders.map(\.1))
+        let usage = folders.reduce(into: [:]) { $0[$1.0] = counted[$1.1] }
+        if usage != tokenUsage { tokenUsage = usage }
+    }
+
+    func missingLimits(for profile: Profile) -> MissingLimits {
+        switch sharedConfigStatus(for: profile) {
+        case .notInstalled: return .needsSetup
+        case .outdated, .broken: return .needsUpdate
+        case .installed: return sharedConfig.jqURL() == nil ? .needsJQ : .waiting
+        }
     }
 
     public init(environment: [String: String] = ProcessInfo.processInfo.environment) {
@@ -195,6 +223,7 @@ public final class AppViewModel {
         // Seed the toggle state from UserDefaults. didSet won't fire during
         // init, so we trigger the appropriate watchers/sync explicitly below.
         self.syncEnabled = testRoot == nil && UserDefaults.standard.bool(forKey: Self.syncEnabledKey)
+        self.theme = testRoot == nil ? AppTheme(savedIn: .standard) : .profile
         self.desktopHintsEnabled = testRoot == nil && UserDefaults.standard.bool(forKey: Self.desktopHintsKey)
 
         do {
@@ -593,7 +622,17 @@ public final class AppViewModel {
         switchingTo == profile.id || signingInProfileID == profile.id || isWaitingForTerminalSignIn(profile)
     }
 
-    /// The color around everything.
+    /// The colors around everything. A theme decides only while a profile is in
+    /// use: gray means that none is, and setup shows the color being chosen.
+    var framePalette: ThemePalette {
+        if sheet != .setup, layoutHealth == .healthy { return palette(for: frameHex) }
+        return ThemePalette(frameHex)
+    }
+
+    /// For what is about one profile.
+    func palette(for hex: String) -> ThemePalette { theme.palette ?? ThemePalette(hex) }
+
+    /// The profile's color that the frame has without a theme.
     var frameHex: String {
         if sheet == .setup {
             switch plannedSetup {
@@ -635,9 +674,10 @@ public final class AppViewModel {
         layoutHealth == .healthy && localState(for: profile) != .setupRequired
     }
 
-    /// Below the name in menus. A missing sign-in matters more than usage.
+    /// Below the name in the panel. A missing sign-in matters more than usage,
+    /// which the active profile has below the list.
     func menuNote(for profile: Profile) -> String? {
-        signInNote(for: profile) ?? planUsage[profile.id]?.summary()
+        signInNote(for: profile) ?? (isActive(profile) ? nil : planUsage[profile.id]?.summary())
     }
 
     /// Whether a restart would go unnoticed.

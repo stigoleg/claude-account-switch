@@ -7,11 +7,12 @@ public enum WindowPage: Hashable, Sendable {
 }
 
 public enum SettingsSection: String, CaseIterable, Sendable {
-    case general, terminal, repair
+    case general, appearance, terminal, repair
 
     var title: String {
         switch self {
         case .general: return "General"
+        case .appearance: return "Appearance"
         case .terminal: return "Terminal"
         case .repair: return "Diagnose & Repair"
         }

@@ -24,6 +24,7 @@ struct SettingsPage: View {
             Group {
                 switch section {
                 case .general: GeneralTab(vm: vm)
+                case .appearance: AppearanceTab(vm: vm)
                 case .terminal: TerminalTab(vm: vm)
                 case .repair: DiagnosticsView(vm: vm)
                 }

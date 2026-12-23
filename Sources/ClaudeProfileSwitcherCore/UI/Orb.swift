@@ -97,6 +97,7 @@ private struct BusyRing: View {
 /// How much of a limit is used.
 struct UsageBar: View {
     let used: Double
+    var height: CGFloat = 6
     @Environment(\.theme) private var theme
 
     var body: some View {
@@ -106,7 +107,7 @@ struct UsageBar: View {
                 .frame(width: max(space.size.height, space.size.width * min(max(used, 0), 1)))
                 .opacity(used > 0 ? 1 : 0)
         }
-        .frame(height: 6)
+        .frame(height: height)
         .accessibilityHidden(true)
     }
 }

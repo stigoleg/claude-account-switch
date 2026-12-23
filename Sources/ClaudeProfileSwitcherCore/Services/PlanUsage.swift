@@ -9,6 +9,8 @@ public struct PlanUsage: Equatable, Sendable {
         public let resetsAt: Date
 
         public var percentText: String { "\(Int(usedPercentage.rounded()))%" }
+        /// Together with what is used it is always 100.
+        public var leftText: String { "\(100 - Int(usedPercentage.rounded()))%" }
     }
 
     public static let filename = ".claude-profile-usage.json"
@@ -42,12 +44,10 @@ public struct PlanUsage: Equatable, Sendable {
         try? FileManager.default.removeItem(at: cliDirectory.appendingPathComponent(filename))
     }
 
-    /// One line for the menu. Says when it was read, because other apps use the
-    /// same limits.
+    /// What is left, in one line for the panel. Says when it was read, because
+    /// other apps use the same limits.
     public func summary(now: Date = .now) -> String {
-        let limits = [
-            fiveHour.map { "5-hour limit \($0.percentText)" }, sevenDay.map { "weekly \($0.percentText)" },
-        ]
+        let limits = [fiveHour.map { "\($0.leftText) left" }, sevenDay.map { "weekly \($0.leftText) left" }]
         let text = limits.compactMap { $0 }.joined(separator: ", ")
         return "\(text.prefix(1).uppercased())\(text.dropFirst()) (\(Self.time(readAt, now: now)))"
     }
@@ -70,5 +70,30 @@ public struct PlanUsage: Equatable, Sendable {
         }
         let readAt: Double
         let rateLimits: Limits
+    }
+}
+
+/// Why there are no limits to show. The status line of the shared Claude setup
+/// saves them, with jq.
+enum MissingLimits {
+    case needsSetup, needsUpdate, needsJQ, waiting
+
+    var text: String {
+        switch self {
+        case .needsSetup: return "Add the shared Claude setup to see how much is left of your limits."
+        case .needsUpdate: return "Update the shared Claude setup to see how much is left of your limits."
+        case .needsJQ: return "Install jq with “brew install jq” to see how much is left of your limits."
+        case .waiting:
+            return
+                "Your limits show after your next message in Claude Code in a terminal, with a Pro, Max or Ultra account."
+        }
+    }
+
+    var button: String? {
+        switch self {
+        case .needsSetup: return "Add…"
+        case .needsUpdate: return "Update…"
+        case .needsJQ, .waiting: return nil
+        }
     }
 }

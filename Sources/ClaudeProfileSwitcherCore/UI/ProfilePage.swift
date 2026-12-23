@@ -24,7 +24,7 @@ struct ProfilePage: View {
                         app("Claude Code", "terminal", .cli, installed: vm.surfaces.cli != .notInstalled)
                     }
                     .fixedSize(horizontal: false, vertical: true)
-                    if let usage = vm.planUsage[profile.id] { self.usage(usage) }
+                    UsageCard(vm: vm, profile: profile, canChange: canChange)
                     ProfileFolders(vm: vm, profile: profile)
                 }
                 more
@@ -176,32 +176,6 @@ struct ProfilePage: View {
         case .checking: return "Checking…"
         case .unknown: return "Can’t check right now"
         }
-    }
-
-    // MARK: - Usage
-
-    private func usage(_ usage: PlanUsage) -> some View {
-        Card {
-            CardHeader("Usage", note: "As of \(PlanUsage.time(usage.readAt)), from Claude Code")
-            HStack(alignment: .top, spacing: 24) {
-                if let limit = usage.fiveHour { bar("5-hour limit", limit) }
-                if let limit = usage.sevenDay { bar("Weekly limit", limit) }
-            }
-        }
-        .help("Updates while you use Claude Code in a terminal")
-    }
-
-    private func bar(_ name: String, _ limit: PlanUsage.Limit) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(name)
-                Spacer(minLength: 8)
-                Text(limit.percentText).font(.friendly(.title3)).monospacedDigit()
-            }
-            UsageBar(used: limit.usedPercentage / 100)
-            Text("Resets \(PlanUsage.time(limit.resetsAt))").font(.subheadline).foregroundStyle(.secondary)
-        }
-        .accessibilityElement(children: .combine)
     }
 
     // MARK: - The rest
