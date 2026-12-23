@@ -60,7 +60,9 @@ final class DiagnosticsServiceTests: XCTestCase {
             bashProfileOverride: home.appendingPathComponent(".bash_profile"),
             fishConfigOverride: home.appendingPathComponent(".config/fish/conf.d/claude-profile-switcher.fish"),
             // Any signed executable will do.
-            dispatcherSourceOverride: URL(fileURLWithPath: "/usr/bin/true"))
+            dispatcherSourceOverride: URL(fileURLWithPath: "/usr/bin/true"),
+            // Not the one on this Mac, which may not have Claude Code.
+            claudeCandidatesOverride: [URL(fileURLWithPath: "/usr/bin/true")])
         let service = DiagnosticsService(manager: manager, shellIntegration: shell, home: home)
         return Harness(
             service: service,
