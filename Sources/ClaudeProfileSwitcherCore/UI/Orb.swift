@@ -44,7 +44,7 @@ struct Orb: View {
 
     private func circle(_ theme: ProfileTheme, _ color: Color) -> some View {
         Circle()
-            .fill(isActive ? AnyShapeStyle(color.gradient) : AnyShapeStyle(.clear))
+            .fill(isActive ? color : .clear)
             .strokeBorder(color, lineWidth: isActive ? 0 : lineWidth)
             .overlay {
                 if size >= 26 {

@@ -106,7 +106,7 @@ struct Paper: ViewModifier {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(theme.page.color)
             .clipShape(.rect(cornerRadius: 12, style: .continuous))
-            .shadow(color: .black.opacity(0.12), radius: 3, y: 1)
+            .shadow(color: .black.opacity(0.06), radius: 4, y: 1)
             .accessibilityElement(children: .contain)
     }
 }

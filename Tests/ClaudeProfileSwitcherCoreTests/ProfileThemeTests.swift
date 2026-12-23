@@ -19,7 +19,7 @@ final class ProfileThemeTests: XCTestCase {
                 for increased in [false, true] {
                     let theme = ProfileTheme(hex: hex, dark: dark, increasedContrast: increased)
                     let text = increased ? 7.0 : 4.5
-                    let shape = increased ? 4.5 : 3.0
+                    let shape = increased ? 4.5 : 2.2
                     let frame = [theme.frameTop, theme.frameBottom, theme.selection]
                     if !increased {
                         XCTAssertGreaterThanOrEqual(theme.button.contrast(with: theme.card), 3, "button shape, \(hex)")
@@ -31,7 +31,7 @@ final class ProfileThemeTests: XCTestCase {
                         ("button", .white, [theme.button], text),
                         ("circle", theme.mark, [theme.page, theme.card], shape),
                         ("circle on the frame", theme.frameMark, frame, shape),
-                        ("letter in the circle", theme.onMark, [theme.mark], shape),
+                        ("letter in the circle", theme.onMark, [theme.mark], 3),
                         ("text on the page", dark ? .white : .black, [theme.page, theme.card], 12),
                     ]
                     for (name, color, backgrounds, ratio) in pairs {
@@ -69,13 +69,28 @@ final class ProfileThemeTests: XCTestCase {
         XCTAssertEqual(ProfileTheme(hex: "?"), ProfileTheme(hex: ProfileTheme.brand))
     }
 
+    /// The page is white or dark, never tinted, and without a hard edge to the
+    /// frame around it.
+    func testThePageIsNeutralAndCloseToTheFrame() {
+        for dark in [false, true] {
+            for hex in colors {
+                let theme = ProfileTheme(hex: hex, dark: dark)
+                XCTAssertEqual(theme.page.chroma, 0)
+                XCTAssertEqual(theme.card.chroma, 0)
+                for frame in [theme.frameTop, theme.frameBottom] {
+                    XCTAssertLessThan(theme.page.contrast(with: frame), 1.35, "\(hex)\(dark ? ", dark" : "")")
+                }
+            }
+        }
+    }
+
     /// The sidebar shows every profile's circle on the active one's frame.
     func testCirclesStandOutOnEveryFrame() {
         for dark in [false, true] {
             let themes = colors.map { ProfileTheme(hex: $0, dark: dark) }
             for one in themes {
                 for frame in themes.flatMap({ [$0.frameTop, $0.frameBottom] }) {
-                    XCTAssertGreaterThan(one.frameMark.contrast(with: frame), 2.6)
+                    XCTAssertGreaterThan(one.frameMark.contrast(with: frame), 1.9)
                 }
             }
         }
@@ -87,7 +102,8 @@ final class ProfileThemeTests: XCTestCase {
             for (index, one) in frames.enumerated() {
                 for other in frames.dropFirst(index + 1) {
                     let distance = abs(one.red - other.red) + abs(one.green - other.green) + abs(one.blue - other.blue)
-                    XCTAssertGreaterThan(distance, 0.03)
+                    // Pink and red are the closest.
+                    XCTAssertGreaterThan(distance, 0.01)
                 }
             }
         }

@@ -2,6 +2,9 @@ import SwiftUI
 
 /// All colors of the app, worked out from one profile's color. The lightness is
 /// adjusted until text is readable, whichever color the user picked.
+///
+/// Only the frame is tinted, with a light gradient. The page is plain white or
+/// dark and close to the frame, so that the two belong together.
 struct ProfileTheme: Equatable {
     /// Around the page: the window and the panel. A soft gradient.
     let frameTop: ThemeColor
@@ -30,29 +33,31 @@ struct ProfileTheme: Equatable {
         let base = ThemeColor(hex: hex) ?? ThemeColor(hex: Self.brand)!
         // Gray, black and white have no hue to speak of.
         let strength = min(base.chroma / 0.12, 1)
-        let hue = base.hue
         func color(_ lightness: Double, _ chroma: Double, turn: Double = 0) -> ThemeColor {
-            ThemeColor(lightness: lightness, chroma: chroma * strength, hue: hue + turn)
+            ThemeColor(lightness: lightness, chroma: chroma * strength, hue: base.hue + turn)
         }
+        func gray(_ lightness: Double) -> ThemeColor { ThemeColor(lightness: lightness, chroma: 0, hue: 0) }
         let text = increasedContrast ? 7.0 : 4.5
-        let shape = increasedContrast ? 4.5 : 3.0
+        // Orange stays orange instead of brown. There is always text next to it.
+        let shape = increasedContrast ? 4.5 : 2.2
 
-        frameTop = dark ? color(0.36, 0.085, turn: 12) : color(0.885, 0.075, turn: 12)
-        frameBottom = dark ? color(0.27, 0.07, turn: -14) : color(0.835, 0.1, turn: -14)
+        frameTop = dark ? color(0.29, 0.034, turn: 12) : color(0.95, 0.032, turn: 12)
+        frameBottom = dark ? color(0.255, 0.032, turn: -14) : color(0.915, 0.05, turn: -14)
+        page = dark ? gray(0.235) : gray(0.995)
+        card = dark ? gray(0.275) : gray(0.968)
+        track = dark ? color(0.38, 0.04) : color(0.9, 0.04)
+
+        // In light, what is selected opens into the page.
         let frame = [frameTop, frameBottom]
-        selection = dark ? color(0.44, 0.09) : color(0.965, 0.025)
-        onFrame = (dark ? color(0.97, 0.015) : color(0.28, 0.06)).readable(on: frame + [selection], ratio: 7)
-        onFrameSecondary = (dark ? color(0.86, 0.04) : color(0.42, 0.08))
+        selection = dark ? color(0.37, 0.04) : page
+        onFrame = (dark ? color(0.97, 0.012) : color(0.3, 0.05)).readable(on: frame + [selection], ratio: 7)
+        onFrameSecondary = (dark ? color(0.84, 0.03) : color(0.46, 0.06))
             .readable(on: frame + [selection], ratio: text)
-
-        page = dark ? color(0.195, 0.012) : color(0.995, 0.003)
-        card = dark ? color(0.25, 0.02) : color(0.968, 0.014)
-        track = dark ? color(0.38, 0.045) : color(0.9, 0.045)
 
         // As close to the picked color as possible.
         frameMark = base.readable(on: frame + [selection], ratio: shape)
         mark = base.readable(on: [page, card], ratio: shape)
-        onMark = mark.contrast(with: .white) >= shape ? .white : .black
+        onMark = mark.contrast(with: .white) >= max(shape, 3) ? .white : .black
         tint = base.readable(on: [page, card], ratio: text)
         // White text on it, and it must stand out from the page itself. With
         // Increase Contrast nothing does both; macOS then draws a border.
@@ -179,7 +184,8 @@ private struct Themed: ViewModifier {
     @Environment(\.colorSchemeContrast) private var contrast
 
     func body(content: Content) -> some View {
-        let theme = ProfileTheme(hex: hex, dark: colorScheme == .dark, increasedContrast: contrast == .increased)
+        let theme = ProfileTheme(
+            hex: hex, dark: colorScheme == .dark, increasedContrast: contrast == .increased)
         content.environment(\.theme, theme).tint(theme.button.color)
     }
 }
