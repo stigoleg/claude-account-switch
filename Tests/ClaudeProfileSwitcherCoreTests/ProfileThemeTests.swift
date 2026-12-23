@@ -1,0 +1,101 @@
+import SwiftUI
+import XCTest
+
+@testable import ClaudeProfileSwitcherCore
+
+final class ProfileThemeTests: XCTestCase {
+    /// The eight to choose from, two that version 1 used, and the hardest ones
+    /// someone can pick in the color picker.
+    private let colors =
+        ProfileColor.allCases.map(\.rawValue) + ["#5B8DEF", "#E07856"]
+        + ["#FFFFFF", "#000000", "#FFFF00", "#00FFFF", "#0000FF", "#00FF00", "#FF00FF", "#808080", "#FFFFF0"]
+
+    func testEverythingIsReadableInEveryColor() {
+        for hex in colors {
+            for dark in [false, true] {
+                for increased in [false, true] {
+                    let theme = ProfileTheme(hex: hex, dark: dark, increasedContrast: increased)
+                    let text = increased ? 7.0 : 4.5
+                    let shape = increased ? 4.5 : 3.0
+                    let frame = [theme.frameTop, theme.frameBottom, theme.selection]
+                    let pairs: [(String, ThemeColor, [ThemeColor], Double)] = [
+                        ("text on the frame", theme.onFrame, frame, text),
+                        ("small text on the frame", theme.onFrameSecondary, frame, text),
+                        ("tint", theme.tint, [theme.page, theme.card], text),
+                        ("button", .white, [theme.button], text),
+                        ("circle", theme.mark, [theme.page, theme.card], shape),
+                        ("circle on the frame", theme.frameMark, frame, shape),
+                        ("letter in the circle", theme.onMark, [theme.mark], shape),
+                        ("text on the page", dark ? .white : .black, [theme.page, theme.card], 12),
+                    ]
+                    for (name, color, backgrounds, ratio) in pairs {
+                        for background in backgrounds {
+                            XCTAssertGreaterThanOrEqual(
+                                color.contrast(with: background), ratio,
+                                "\(name), \(hex)\(dark ? ", dark" : "")\(increased ? ", increased contrast" : "")")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func testContrastAndConversionAreRight() throws {
+        XCTAssertEqual(ThemeColor.white.contrast(with: .black), 21, accuracy: 0.1)
+        let gray = try XCTUnwrap(ThemeColor(hex: "#767676"))
+        XCTAssertEqual(gray.contrast(with: .white), 4.54, accuracy: 0.02)
+        for hex in colors {
+            let color = try XCTUnwrap(ThemeColor(hex: hex))
+            XCTAssertEqual(color.color.hexString, hex, "there and back")
+        }
+        XCTAssertNil(ThemeColor(hex: "blue"))
+    }
+
+    func testKeepsThePickedColorWhereItCan() throws {
+        for preset in ProfileColor.allCases {
+            let picked = try XCTUnwrap(ThemeColor(hex: preset.rawValue))
+            for dark in [false, true] {
+                let mark = ProfileTheme(hex: preset.rawValue, dark: dark).mark
+                XCTAssertEqual(mark.hue, picked.hue, accuracy: 0.01, preset.name)
+            }
+        }
+        // A damaged value still gives a usable app.
+        XCTAssertEqual(ProfileTheme(hex: "?"), ProfileTheme(hex: ProfileTheme.brand))
+    }
+
+    /// The sidebar shows every profile's circle on the active one's frame.
+    func testCirclesStandOutOnEveryFrame() {
+        for dark in [false, true] {
+            let themes = colors.map { ProfileTheme(hex: $0, dark: dark) }
+            for one in themes {
+                for frame in themes.flatMap({ [$0.frameTop, $0.frameBottom] }) {
+                    XCTAssertGreaterThan(one.frameMark.contrast(with: frame), 2.6)
+                }
+            }
+        }
+    }
+
+    func testProfilesHaveDifferentFrames() {
+        for dark in [false, true] {
+            let frames = ProfileColor.allCases.map { ProfileTheme(hex: $0.rawValue, dark: dark).frameBottom.rgb }
+            for (index, one) in frames.enumerated() {
+                for other in frames.dropFirst(index + 1) {
+                    let distance = abs(one.red - other.red) + abs(one.green - other.green) + abs(one.blue - other.blue)
+                    XCTAssertGreaterThan(distance, 0.03)
+                }
+            }
+        }
+    }
+
+    func testTheNewColorEndsUpEverywhere() {
+        let window = CGRect(x: 0, y: 0, width: 860, height: 640)
+        for origin in [CGPoint(x: 28, y: 70), CGPoint(x: 28, y: 600), CGPoint(x: -50, y: 900)] {
+            let start = Flow(origin: origin, progress: 0).path(in: window)
+            XCTAssertFalse(start.contains(CGPoint(x: 430, y: 320)))
+            let last = Flow(origin: origin, progress: 0.9999).path(in: window)
+            for corner in [CGPoint(x: 1, y: 1), CGPoint(x: 859, y: 1), CGPoint(x: 1, y: 639), CGPoint(x: 859, y: 639)] {
+                XCTAssertTrue(last.contains(corner), "\(origin) \(corner)")
+            }
+        }
+    }
+}

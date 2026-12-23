@@ -32,11 +32,13 @@ public final class AppViewModel {
     /// Whether the window is open, so that `reportError` knows if the alert on
     /// it will be seen.
     public var profilesWindowVisible = false
-    /// The pane that was open last is shown the next time too.
-    public var selectedTab: WindowTab {
-        didSet { if savesSettings { UserDefaults.standard.set(selectedTab.rawValue, forKey: Self.selectedTabKey) } }
-    }
-    /// The one sheet on the window. Setting another replaces it, so a
+    /// Nil follows the active profile.
+    public var page: WindowPage?
+    /// Where a switch that is under way goes.
+    public private(set) var switchingTo: UUID?
+    /// Only a view can open a window; the one in the menu bar provides this.
+    public var openWindow: (() -> Void)?
+    /// The one sheet on the window; setup fills it. Setting another replaces it, so a
     /// follow-up never opens on top of the sheet that led to it.
     public var sheet: WindowSheet?
     /// Shown inside the setup sheet, which stays open to try again.
@@ -95,7 +97,6 @@ public final class AppViewModel {
         }
     }
 
-    private static let selectedTabKey = "com.stigole.ClaudeProfileSwitcher.selectedTab"
     private static let syncEnabledKey = "com.stigole.ClaudeProfileSwitcher.iCloudSyncEnabled"
     private static let desktopHintsKey = "com.stigole.ClaudeProfileSwitcher.desktopHintsEnabled"
 
@@ -130,8 +131,6 @@ public final class AppViewModel {
     public init(environment: [String: String] = ProcessInfo.processInfo.environment) {
         let testRoot = environment["CPS_TEST_ROOT"].map { URL(fileURLWithPath: $0, isDirectory: true) }
         self.sandbox = testRoot
-        let lastTab = testRoot == nil ? UserDefaults.standard.string(forKey: Self.selectedTabKey) : nil
-        self.selectedTab = lastTab.flatMap(WindowTab.init) ?? .profiles
         self.launchAtLoginEnabled = testRoot == nil && launchAtLogin.isEnabled
         let s = ProfileStore(supportRoot: testRoot?.appendingPathComponent("support", isDirectory: true))
         s.load()
@@ -203,7 +202,6 @@ public final class AppViewModel {
             self.lastError = error.localizedDescription
         }
         if case .needed = manager.migrationState() {
-            self.selectedTab = .profiles
             self.sheet = .setup
         }
         refreshLoginStatuses()
@@ -514,6 +512,7 @@ public final class AppViewModel {
         if installSharedConfig {
             self.installSharedConfig(profile, yolo: nil, documentSkills: false)
         }
+        page = .profile(profile.id)
         sheet = .signIn(profile)
     }
 
@@ -563,6 +562,44 @@ public final class AppViewModel {
     public func requestSwitch(to profile: Profile) {
         guard profile.id != store.activeProfileID, confirmsSwitch(to: profile) else { return }
         switchTo(profile)
+    }
+
+    // MARK: - The window
+
+    /// Which one is active only means something while profiles work.
+    func isActive(_ profile: Profile) -> Bool {
+        layoutHealth == .healthy && profile.id == store.activeProfileID
+    }
+
+    func isBusy(_ profile: Profile) -> Bool {
+        switchingTo == profile.id || signingInProfileID == profile.id || isWaitingForTerminalSignIn(profile)
+    }
+
+    /// The color around everything.
+    var frameHex: String {
+        switch layoutHealth {
+        case .turnedOff: return ProfileTheme.off
+        case .migrationRequired: return ProfileTheme.brand
+        case .healthy, .recoveryRequired, .unsupportedFilesystem:
+            return store.activeProfile?.colorHex ?? ProfileTheme.brand
+        }
+    }
+
+    /// Nil when there are no profiles.
+    var shownPage: WindowPage? {
+        switch page {
+        case .settings: return page
+        case .profile(let id) where store.profiles.contains { $0.id == id }: return page
+        case .profile, nil: return (store.activeProfile ?? store.profiles.first).map { .profile($0.id) }
+        }
+    }
+
+    public func showWindow(_ page: WindowPage? = nil, sheet: WindowSheet? = nil) {
+        if let page { self.page = page }
+        // Never in place of a sheet that is in use.
+        if let sheet { self.sheet = sheet }
+        openWindow?()
+        NSApplication.shared.activate(ignoringOtherApps: true)
     }
 
     func canSwitch(to profile: Profile) -> Bool {
@@ -665,14 +702,19 @@ public final class AppViewModel {
 
     @discardableResult
     public func switchTo(_ profile: Profile, relaunchDesktop: Bool = true) -> Task<Void, Never>? {
-        runExclusive { [self] in
+        let previous = store.activeProfileID
+        return runExclusive { [self] in
+            switchingTo = profile.id
             defer {
+                switchingTo = nil
                 refreshLoginStatuses()
                 // Refresh after profile changes in case the available real
                 // Claude binary came from a profile-local installation.
                 surfaces.refreshSoon(force: true)
             }
             let result = try await manager.switchTo(profile, relaunchDesktop: relaunchDesktop)
+            // Whoever looked at the active profile keeps doing so.
+            if let previous, page == .profile(previous) { page = nil }
             if let relaunchError = result.relaunchError {
                 reportError(
                     "Switched to “\(profile.name)”, but Claude Desktop couldn’t be reopened: \(relaunchError)"

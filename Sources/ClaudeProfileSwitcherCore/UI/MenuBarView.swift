@@ -2,7 +2,6 @@ import SwiftUI
 
 public struct MenuBarView: View {
     @Bindable var vm: AppViewModel
-    @Environment(\.openWindow) private var openWindow
 
     public init(vm: AppViewModel) {
         self._vm = Bindable(wrappedValue: vm)
@@ -13,9 +12,9 @@ public struct MenuBarView: View {
         switch health {
         case .turnedOff:
             Text("Profiles are turned off")
-            Button("Turn On Again…") { show(.setup) }
+            Button("Turn On Again…") { vm.showWindow(sheet: .setup) }
         case .migrationRequired:
-            Button("Finish Setup…") { show(.setup) }
+            Button("Finish Setup…") { vm.showWindow(sheet: .setup) }
         case .healthy, .recoveryRequired, .unsupportedFilesystem:
             Section("Profiles") {
                 ForEach(Array(vm.store.profiles.enumerated()), id: \.element.id) { index, profile in
@@ -39,7 +38,7 @@ public struct MenuBarView: View {
 
         Divider()
 
-        Button("New Profile…") { show(.newProfile) }
+        Button("New Profile…") { vm.showWindow(sheet: .newProfile) }
             .keyboardShortcut("n", modifiers: .command)
             .disabled(health != .healthy)
             // The menu is rebuilt each time it opens; keep the items accurate.
@@ -57,13 +56,14 @@ public struct MenuBarView: View {
         Divider()
 
         if let update = vm.updates.available {
-            Button("Update to Version \(update.version.description)…") { show(.update, in: .general) }
+            Button("Update to Version \(update.version.description)…") {
+                vm.showWindow(.settings(.general), sheet: .update)
+            }
         }
         Button(vm.diagnosticsHasErrors ? "Problems Found…" : "Diagnose & Repair…") {
-            openWindow(id: "diagnostics")
-            NSApp.activate(ignoringOtherApps: true)
+            vm.showWindow(.settings(.repair))
         }
-        Button("Settings…") { show(nil, in: nil) }
+        Button("Settings…") { vm.showWindow(.settings(.general)) }
             .keyboardShortcut(",", modifiers: .command)
 
         Divider()
@@ -73,13 +73,5 @@ public struct MenuBarView: View {
             if vm.isSwitching { NSApp.terminate(nil) } else { NSApp.quit() }
         }
         .keyboardShortcut("q", modifiers: .command)
-    }
-
-    /// Without a pane, the window shows the one that was open last.
-    private func show(_ sheet: WindowSheet?, in tab: WindowTab? = .profiles) {
-        if let tab { vm.selectedTab = tab }
-        if let sheet { vm.sheet = sheet }
-        openWindow(id: "profiles")
-        NSApp.activate(ignoringOtherApps: true)
     }
 }

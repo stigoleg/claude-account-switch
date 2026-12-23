@@ -288,13 +288,14 @@ final class SignInStatusTests: XCTestCase {
         XCTAssertFalse(off.contains { $0.title.hasPrefix("Work") }, "nothing to switch to while turned off")
     }
 
-    func testEscClosesTheDetailsWithoutRenaming() async throws {
+    func testEscStopsEditingWithoutRenaming() async throws {
         let (tmp, cleanup) = try TestSupport.makeTempDirectory()
         defer { cleanup() }
         let (vm, profile) = try await makeViewModel(in: tmp)
-        vm.sheet = .details(profile)
+        var isDone = false
         let window = NSWindow(
-            contentViewController: NSHostingController(rootView: ProfileDetailSheet(vm: vm, profile: profile)))
+            contentViewController: NSHostingController(
+                rootView: ProfileEditor(vm: vm, profile: profile) { isDone = true }))
         window.isReleasedWhenClosed = false
         defer { window.close() }
         window.layoutIfNeeded()
@@ -313,8 +314,57 @@ final class SignInStatusTests: XCTestCase {
                 context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53
             ))
         XCTAssertTrue(window.performKeyEquivalent(with: esc))
-        await eventually("closed") { vm.sheet == nil }
+        await eventually("closed") { isDone }
         XCTAssertEqual(vm.store.profiles.first?.name, profile.name)
+    }
+
+    func testTheWindowShowsTheRightPage() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, first) = try await makeViewModel(in: tmp)
+        XCTAssertEqual(vm.shownPage, .profile(first.id), "the active one, without a choice")
+
+        try vm.createProfile(named: "Work")
+        let work = try XCTUnwrap(vm.store.profiles.last)
+        XCTAssertEqual(vm.shownPage, .profile(work.id), "a new one is shown at once")
+        XCTAssertEqual(vm.frameHex, first.colorHex, "looking at another doesn't change the frame")
+        XCTAssertTrue(vm.isActive(first))
+
+        // Whoever looks at the active profile sees the next one after a switch.
+        vm.page = .profile(first.id)
+        await vm.switchTo(work)?.value
+        XCTAssertEqual(vm.shownPage, .profile(work.id))
+        XCTAssertEqual(vm.frameHex, vm.store.activeProfile?.colorHex)
+        XCTAssertNil(vm.switchingTo)
+
+        // Someone who reads the settings isn't moved.
+        vm.page = .settings(.terminal)
+        await vm.switchTo(first)?.value
+        XCTAssertEqual(vm.shownPage, .settings(.terminal))
+
+        vm.page = .profile(work.id)
+        vm.delete(work)
+        XCTAssertEqual(vm.shownPage, .profile(first.id), "a deleted one gives way to the active one")
+
+        var opened = 0
+        vm.openWindow = { opened += 1 }
+        vm.showWindow(.settings(.repair))
+        XCTAssertEqual(opened, 1)
+        XCTAssertEqual(vm.shownPage, .settings(.repair))
+    }
+
+    func testAFailedSwitchKeepsThePageAndTheFrame() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, first) = try await makeViewModel(in: tmp)
+        let work = try vm.manager.createProfile(name: "Work")
+        try FileManager.default.removeItem(at: vm.store.desktopDirectory(work))
+        vm.runAlert = { _ in .alertFirstButtonReturn }
+        await vm.switchTo(work)?.value
+        XCTAssertEqual(vm.store.activeProfileID, first.id)
+        XCTAssertEqual(vm.shownPage, .profile(first.id))
+        XCTAssertEqual(vm.frameHex, first.colorHex)
+        XCTAssertNil(vm.switchingTo)
     }
 
     func testDesktopStaysClosedWhenAFailedSetupNeedsRepair() async throws {
