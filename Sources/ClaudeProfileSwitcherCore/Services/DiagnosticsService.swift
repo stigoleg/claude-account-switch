@@ -164,7 +164,7 @@ public final class DiagnosticsService {
             let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
             return DiagnosticsService(
                 manager: ProfileManager(store: store),
-                shellIntegration: ShellIntegrationService(store: store),
+                shellIntegration: ShellIntegrationService(store: store, settings: .standard),
                 home: home,
                 sharedConfig: SharedConfigService(
                     bundleURL: SharedConfigService.bundledResourceURL,

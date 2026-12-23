@@ -26,6 +26,18 @@ struct GeneralTab: View {
                 }
             }
 
+            Section {
+                LabeledContent {
+                    ShortcutField(shortcut: vm.shortcut)
+                } label: {
+                    Text("Keyboard shortcut")
+                    Text("Shows the list of profiles by the pointer, in any app.")
+                }
+                if let problem = vm.shortcut.problem {
+                    StatusLabel(problem, symbol: "exclamationmark.triangle.fill", color: .orange)
+                }
+            }
+
             Section("iCloud") {
                 Toggle(isOn: $vm.syncEnabled) {
                     Text("Sync the list of profiles between your Macs")
@@ -70,6 +82,11 @@ struct GeneralTab: View {
                     Text("Asks GitHub for a new release at launch and once a day. Nothing about your profiles is sent.")
                 }
                 .disabled(vm.updates.currentVersion == nil)
+                Toggle(isOn: Bindable(vm.updates).installsAutomatically) {
+                    Text("Install updates automatically")
+                    Text("The app restarts when none of its windows are open and nothing is running.")
+                }
+                .disabled(vm.updates.currentVersion == nil || !vm.updates.checksAutomatically)
             }
 
             Section("Help") {

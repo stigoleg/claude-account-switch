@@ -175,6 +175,117 @@ final class UpdateTests: XCTestCase {
             try FileManager.default.contentsOfDirectory(atPath: app.deletingLastPathComponent().path), ["Test.app"])
     }
 
+    // MARK: - Installing by itself
+
+    private func makeSettings() throws -> (UserDefaults, () -> Void) {
+        let suite = "UpdateTests-\(UUID().uuidString)"
+        let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+        return (settings, { settings.removePersistentDomain(forName: suite) })
+    }
+
+    private func eventually(_ what: String, _ condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(15)
+        while !condition(), Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(condition(), what)
+    }
+
+    func testInstallsByItselfOnlyWhenAskedAndNotInUse() async throws {
+        let (settings, remove) = try makeSettings()
+        defer { remove() }
+        try makeApp(at: app, version: "2.0.0")
+        let archive = try makeArchive { try makeApp(at: $0, version: "2.1.0") }
+        let feed = try writeFeed(tag: "v2.1.0", archive: archive)
+
+        let service = makeService(feed: feed, settings: settings)
+        var restarts = 0
+        var isIdle = true
+        service.restart = { _ in restarts += 1 }
+        service.isIdle = { isIdle }
+        service.idleInterval = .milliseconds(20)
+        try await eventually("found") { service.available != nil }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(try installedData(), "version 2.0.0", "off until it is turned on")
+
+        // It is turned on in a window, so the app is in use at that time.
+        isIdle = false
+        service.installsAutomatically = true
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(try installedData(), "version 2.0.0")
+        isIdle = true
+        try await eventually("restarted") { restarts == 1 }
+        XCTAssertEqual(try installedData(), "version 2.1.0")
+
+        let next = makeService(feed: feed, current: "2.1.0", settings: settings)
+        XCTAssertTrue(next.installsAutomatically, "the choice is remembered")
+        XCTAssertEqual(try XCTUnwrap(next.installedAt).timeIntervalSinceNow, 0, accuracy: 30)
+        XCTAssertNil(makeQuietService(feed: feed, current: "2.2.0").installedAt)
+    }
+
+    /// The answers are for: before the download, after it, and after installing.
+    func testInstallingByItselfNeverInterrupts() async throws {
+        let (settings, remove) = try makeSettings()
+        defer { remove() }
+        settings.set(true, forKey: "com.stigole.ClaudeProfileSwitcher.installsUpdates")
+        try makeApp(at: app, version: "2.0.0")
+        let archive = try makeArchive { try makeApp(at: $0, version: "2.1.0") }
+        let service = makeService(feed: try writeFeed(tag: "v2.1.0", archive: archive), settings: settings)
+        var answers = [true, false, true, true, false]
+        var isIdle = false
+        var restarts = 0
+        service.isIdle = { answers.isEmpty ? isIdle : answers.removeFirst() }
+        service.idleInterval = .milliseconds(20)
+        service.restart = { _ in restarts += 1 }
+
+        try await eventually("waits") { service.activity == .waitingToRestart(AppVersion("2.1.0")!) }
+        XCTAssertEqual(answers, [], "put off after the first download, and tried again")
+        XCTAssertEqual(try installedData(), "version 2.1.0")
+        XCTAssertTrue(service.statusText.contains("starts when you close"), service.statusText)
+        XCTAssertEqual(restarts, 0)
+        // The new version is in place, so none of this may stop the restart.
+        service.installsAutomatically = false
+        service.installsAutomatically = true
+        service.checksAutomatically = false
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(service.activity, .waitingToRestart(AppVersion("2.1.0")!))
+        isIdle = true
+        try await eventually("restarted") { restarts == 1 }
+    }
+
+    func testFailedVersionIsNotInstalledByItselfAgain() async throws {
+        let (settings, remove) = try makeSettings()
+        defer { remove() }
+        settings.set(true, forKey: "com.stigole.ClaudeProfileSwitcher.installsUpdates")
+        try makeApp(at: app, version: "2.0.0")
+        let broken = root.appendingPathComponent("broken.zip")
+        try Data("not a zip".utf8).write(to: broken)
+        let first = makeService(feed: try writeFeed(tag: "v2.1.0", archive: broken), settings: settings)
+        first.isIdle = { true }
+        first.idleInterval = .milliseconds(20)
+        try await eventually("failed") { first.problem != nil }
+        XCTAssertNotNil(first.available, "the user can still try")
+        XCTAssertEqual(try installedData(), "version 2.0.0")
+
+        // Not after a restart either, even if the download works by then.
+        let archive = try makeArchive { try makeApp(at: $0, version: "2.1.0") }
+        let second = makeService(feed: try writeFeed(tag: "v2.1.0", archive: archive), settings: settings)
+        second.isIdle = { true }
+        second.idleInterval = .milliseconds(20)
+        try await eventually("found") { second.available != nil && second.activity == nil }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(try installedData(), "version 2.0.0")
+
+        // The next version gets its own chance.
+        try? FileManager.default.removeItem(at: root.appendingPathComponent("new"))
+        try? FileManager.default.removeItem(at: archive)
+        let newer = try makeArchive { try makeApp(at: $0, version: "2.2.0") }
+        let third = makeService(feed: try writeFeed(tag: "v2.2.0", archive: newer), settings: settings)
+        var restarts = 0
+        third.isIdle = { true }
+        third.restart = { _ in restarts += 1 }
+        try await eventually("restarted") { restarts == 1 }
+        XCTAssertEqual(try installedData(), "version 2.2.0")
+    }
+
     /// Whatever is wrong with the download, the installed app stays.
     func testRefusesWhatItCannotTrust() throws {
         let version = try XCTUnwrap(AppVersion("2.1.0"))

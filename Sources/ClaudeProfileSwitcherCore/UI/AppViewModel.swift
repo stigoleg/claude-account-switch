@@ -20,14 +20,17 @@ public final class AppViewModel {
     public let diagnostics: DiagnosticsService
     public let sharedConfig: SharedConfigService
     public let updates: UpdateService
+    public let terminal: TerminalLauncher
+    public let shortcut: GlobalShortcut
     private var updateTask: Task<Void, Never>?
+    private var switchRequests: FolderWatcher?
 
     public var isSwitching = false
     public var lastError: String?
     /// Good news or information; never shown as an error.
     public var notice: String?
-    /// Tracked by ProfilesWindow's onAppear/onDisappear so `reportError` knows
-    /// whether the window-scoped alert will actually be seen.
+    /// Whether the window is open, so that `reportError` knows if the alert on
+    /// it will be seen.
     public var profilesWindowVisible = false
     /// The pane that was open last is shown the next time too.
     public var selectedTab: WindowTab {
@@ -58,16 +61,18 @@ public final class AppViewModel {
     }
     public private(set) var loginStatuses: [UUID: ProfileLoginStatus] = [:]
     public private(set) var terminalState = TerminalState.checking
-    /// Result of the last "Pin a folder" action, shown next to the button.
-    public private(set) var pinResult: String?
+    public private(set) var shells: [CLIIntegrationStatus] = []
+    public private(set) var pinnedFolders: [PinnedFolder] = []
     public var backupVerificationMessage: String?
     public private(set) var diagnosticFindings: [DiagnosticFinding] = []
     private var diagnosticsTask: Task<Void, Never>?
     public private(set) var isDiagnosing = false
     public private(set) var sharedConfigStatuses: [UUID: SharedConfigStatus] = [:]
 
+    /// The folder that stands in for the home folder while testing.
+    private let sandbox: URL?
     /// False in the sandbox, which must not change the real app's settings.
-    private let savesSettings: Bool
+    private var savesSettings: Bool { sandbox == nil }
     public private(set) var launchAtLoginEnabled: Bool
     /// macOS keeps the app out of the login items until the user allows it.
     public private(set) var launchAtLoginNeedsApproval = false
@@ -101,7 +106,7 @@ public final class AppViewModel {
         case .launchingDesktop: return "Opening Claude Desktop…"
         case .waitingForDesktop:
             return "Complete the sign-in in the Claude Desktop window. This updates when you are done."
-        case .launchingCLI: return "Opening Terminal…"
+        case .launchingCLI: return "Opening \(terminal.selected.name)…"
         case .done: return nil
         }
     }
@@ -109,23 +114,33 @@ public final class AppViewModel {
     /// Both come from the disk, which can't tell the window that it changed.
     public private(set) var layoutHealth = LayoutHealth.healthy
     public private(set) var latestBackup: MigrationBackup?
+    public private(set) var planUsage: [UUID: PlanUsage] = [:]
 
     public func refreshFromDisk() {
         let health = manager.layoutHealth
         if health != layoutHealth { layoutHealth = health }
         let backup = manager.layout.availableBackups().first
         if backup != latestBackup { latestBackup = backup }
+        let usage = store.profiles.reduce(into: [:]) {
+            $0[$1.id] = PlanUsage.read(cliDirectory: store.cliDirectory($1))
+        }
+        if usage != planUsage { planUsage = usage }
     }
 
     public init(environment: [String: String] = ProcessInfo.processInfo.environment) {
         let testRoot = environment["CPS_TEST_ROOT"].map { URL(fileURLWithPath: $0, isDirectory: true) }
-        self.savesSettings = testRoot == nil
+        self.sandbox = testRoot
         let lastTab = testRoot == nil ? UserDefaults.standard.string(forKey: Self.selectedTabKey) : nil
         self.selectedTab = lastTab.flatMap(WindowTab.init) ?? .profiles
         self.launchAtLoginEnabled = testRoot == nil && launchAtLogin.isEnabled
         let s = ProfileStore(supportRoot: testRoot?.appendingPathComponent("support", isDirectory: true))
         s.load()
         self.store = s
+        let terminal = TerminalLauncher(
+            configDirectory: ShellIntegrationService.configDirectory(testRoot: testRoot),
+            settings: testRoot == nil ? .standard : nil,
+            opensWindows: testRoot == nil)
+        self.terminal = terminal
         if let testRoot {
             let cli = testRoot.appendingPathComponent("home/.claude", isDirectory: true)
             let desktop = testRoot.appendingPathComponent(
@@ -140,7 +155,7 @@ public final class AppViewModel {
                 openCLILogin: TestModeClaudeCodeRunner.completeLogin)
             self.shellIntegration = ShellIntegrationService(
                 store: s,
-                configDirectoryOverride: testRoot.appendingPathComponent("config"),
+                configDirectoryOverride: ShellIntegrationService.configDirectory(testRoot: testRoot),
                 zshrcOverride: testRoot.appendingPathComponent("home/.zshrc"),
                 shellIsZshOverride: true,
                 bashrcOverride: testRoot.appendingPathComponent("home/.bashrc"),
@@ -150,8 +165,13 @@ public final class AppViewModel {
             self.sync = ProfileSyncService(
                 store: s, cloudDirectory: testRoot.appendingPathComponent("icloud"))
         } else {
-            self.manager = ProfileManager(store: s)
-            self.shellIntegration = ShellIntegrationService(store: s)
+            self.manager = ProfileManager(
+                store: s,
+                openCLILogin: { claude, configDirectory in
+                    try await terminal.run(
+                        [claude.path, "auth", "login"], environment: ["CLAUDE_CONFIG_DIR": configDirectory.path])
+                })
+            self.shellIntegration = ShellIntegrationService(store: s, settings: .standard)
             self.sync = ProfileSyncService(store: s)
         }
         self.desktopHint = DesktopHintWatcher(store: s, hintFileURL: shellIntegration.desktopHintURL)
@@ -170,6 +190,7 @@ public final class AppViewModel {
             sharedConfig: sharedConfig)
         self.surfaces = SurfaceAvailability(locator: manager.surfaceLocator)
         self.updates = .forRunningApp(testRoot: testRoot)
+        self.shortcut = GlobalShortcut(settings: testRoot == nil ? .standard : nil)
         // Seed the toggle state from UserDefaults. didSet won't fire during
         // init, so we trigger the appropriate watchers/sync explicitly below.
         self.syncEnabled = testRoot == nil && UserDefaults.standard.bool(forKey: Self.syncEnabledKey)
@@ -203,8 +224,16 @@ public final class AppViewModel {
             self.requestSwitch(to: profile)
         }
 
+        shortcut.onPress = { [weak self] in
+            guard let self else { return }
+            refreshFromDisk()
+            ProfileListMenu.show(self)
+        }
+        updates.isIdle = { [weak self] in self?.isIdle ?? false }
+
         if syncEnabled { startSync() }
         if desktopHintsEnabled { desktopHint.start() }
+        startAnsweringSwitchRequests()
         // Keep the shell integration's profile-paths manifest up to date whenever
         // the profile list changes; surface any persistence errors that came
         // from the last save.
@@ -268,15 +297,12 @@ public final class AppViewModel {
 
     public func refreshShellIntegrationState() {
         let statuses = shellIntegration.integrationStatuses()
+        shells = statuses
         Task { [weak self] in
             guard let self else { return }
             let signatureValid = await self.shellIntegration.verifyDispatcherSignature()
             self.terminalState = TerminalState(shells: statuses, helperWorks: signatureValid)
         }
-    }
-
-    public var cliIntegrationStatuses: [CLIIntegrationStatus] {
-        shellIntegration.integrationStatuses()
     }
 
     public var syncStatusText: String {
@@ -535,16 +561,83 @@ public final class AppViewModel {
     /// switching if Claude Desktop is currently running — otherwise the swap
     /// would terminate their in-flight chat.
     public func requestSwitch(to profile: Profile) {
-        if profile.id == store.activeProfileID { return }
-        if manager.claudeApp.isClaudeRunning {
-            guard
-                confirm(
-                    "Switch to “\(profile.name)”?",
-                    "Claude Desktop closes and opens again with this profile. A message you have not sent may be lost.",
-                    button: "Switch")
-            else { return }
-        }
+        guard profile.id != store.activeProfileID, confirmsSwitch(to: profile) else { return }
         switchTo(profile)
+    }
+
+    func canSwitch(to profile: Profile) -> Bool {
+        !isSwitching && layoutHealth == .healthy && localState(for: profile) != .setupRequired
+    }
+
+    /// Below the name in menus. A missing sign-in matters more than usage.
+    func menuNote(for profile: Profile) -> String? {
+        signInNote(for: profile) ?? planUsage[profile.id]?.summary()
+    }
+
+    /// Whether a restart would go unnoticed.
+    private var isIdle: Bool {
+        // A hidden app has no visible windows, but the user comes back to them.
+        !isSwitching && terminalSignIns.isEmpty && !profilesWindowVisible
+            && RunLoop.main.currentMode != .eventTracking && NSApp.modalWindow == nil
+            && !NSApp.windows.contains {
+                $0.styleMask.contains(.titled) && ($0.isVisible || $0.isMiniaturized)
+            }
+    }
+
+    private func confirmsSwitch(to profile: Profile) -> Bool {
+        guard manager.claudeApp.isClaudeRunning else { return true }
+        return confirm(
+            "Switch to “\(profile.name)”?",
+            "Claude Desktop closes and opens again with this profile. A message you have not sent may be lost.",
+            button: "Switch")
+    }
+
+    /// `claude-profile use` in a terminal asks the app through a folder.
+    private func startAnsweringSwitchRequests() {
+        let folder = SwitchRequestFolder(configDirectory: shellIntegration.configDirectory)
+        try? folder.create()
+        switchRequests = FolderWatcher(folder.url) { [weak self] in self?.answerSwitchRequests(in: folder) }
+        // One may be the reason that the app was opened.
+        answerSwitchRequests(in: folder)
+    }
+
+    private func answerSwitchRequests(in folder: SwitchRequestFolder) {
+        if switchRequests?.isValid == false { startAnsweringSwitchRequests() }
+        for request in folder.takeRequests() {
+            // An alert that is opened from the main queue would hold up
+            // everything else that waits there.
+            RunLoop.main.perform(inModes: [.default]) { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.carryOut(request) { answer in try? folder.answer(request, answer) }
+                }
+            }
+        }
+    }
+
+    private func carryOut(_ request: SwitchRequest, answer: @escaping @MainActor (SwitchRequest.Answer) -> Void) {
+        guard let profile = store.profiles.first(where: { $0.id == request.profileID }) else {
+            return answer(.init(.failed, message: "That profile no longer exists."))
+        }
+        if profile.id == store.activeProfileID { return answer(.init(.alreadyActive)) }
+        guard !isSwitching else { return answer(.init(.failed, message: AppBusyError().localizedDescription)) }
+        // The menus don't offer these. Claude Desktop must not close for nothing.
+        refreshFromDisk()
+        guard layoutHealth == .healthy else {
+            return answer(
+                .init(.failed, message: "Open Claude Profile Switcher first: something needs your attention."))
+        }
+        guard canSwitch(to: profile) else {
+            return answer(.init(.failed, message: "“\(profile.name)” is not set up on this Mac yet."))
+        }
+        guard confirmsSwitch(to: profile) else { return answer(.init(.declined)) }
+        let switching = switchTo(profile)
+        Task {
+            await switching?.value
+            answer(
+                store.activeProfileID == profile.id
+                    ? .init(.switched)
+                    : .init(.failed, message: "The switch did not work. Claude Profile Switcher shows why."))
+        }
     }
 
     /// Run a mutually-exclusive async operation behind the `isSwitching` flag.
@@ -570,7 +663,8 @@ public final class AppViewModel {
         }
     }
 
-    public func switchTo(_ profile: Profile, relaunchDesktop: Bool = true) {
+    @discardableResult
+    public func switchTo(_ profile: Profile, relaunchDesktop: Bool = true) -> Task<Void, Never>? {
         runExclusive { [self] in
             defer {
                 refreshLoginStatuses()
@@ -843,22 +937,100 @@ public final class AppViewModel {
         refreshShellIntegrationState()
     }
 
+    /// Leaving out the last shell is the same as turning it off altogether.
+    public func setShell(_ shell: CLIIntegrationStatus.Shell, on: Bool) {
+        if !on, !shells.contains(where: { $0.installed && $0.shell != shell }) { return turnOffTerminal() }
+        do {
+            try shellIntegration.setShell(shell, on: on)
+        } catch {
+            reportError("Couldn’t change the startup file for \(shell.rawValue). \(error.localizedDescription)")
+        }
+        refreshShellIntegrationState()
+    }
+
+    public func showStartupFile(_ shell: CLIIntegrationStatus.Shell) {
+        NSWorkspace.shared.activateFileViewerSelecting([shellIntegration.startupFile(for: shell)])
+    }
+
+    /// In a new terminal window. The active profile and Claude Desktop stay as
+    /// they are.
+    public func openClaudeCode(with profile: Profile, in folder: URL) {
+        guard FileManager.default.fileExists(atPath: folder.path) else {
+            return reportError(
+                "Couldn’t find the folder “\(folder.lastPathComponent)”. It may have been moved or deleted.")
+        }
+        let command = shellIntegration.profileCommandURL.path
+        // The helper finds the sandbox the same way as the app.
+        let environment = sandbox.map { ["CPS_TEST_ROOT": $0.path] } ?? [:]
+        Task {
+            do {
+                // It is there already unless Terminal support was never on.
+                if !FileManager.default.isExecutableFile(atPath: command) { try shellIntegration.installDispatcher() }
+                try await terminal.run([command, "run", profile.id.uuidString], environment: environment, in: folder)
+            } catch {
+                reportError(error.localizedDescription)
+            }
+        }
+    }
+
+    // MARK: - Pinned folders
+
+    private var pins: PinnedFolders { PinnedFolders(configDirectory: shellIntegration.configDirectory) }
+
+    /// What was last known, for the menu.
+    public func refreshPinnedFolders() {
+        let known = pins.remembered().map { pin in
+            // Whether it is there was found out by the check below.
+            pinnedFolders.first { $0.folder == pin.folder && $0.value == pin.value } ?? pin
+        }
+        if known != pinnedFolders { pinnedFolders = known }
+    }
+
+    /// The files can change outside the app at any time. Reading them can take
+    /// long, on a server for example.
+    public func checkPinnedFolders() async {
+        let pins = pins
+        let current = await Task.detached { pins.all() }.value
+        if current != pinnedFolders { pinnedFolders = current }
+    }
+
+    /// Nil when the file names a profile that doesn't exist.
+    public func profile(for pin: PinnedFolder) -> Profile? { store.profiles.matching(pin.value) }
+
     /// Make `claude` use one profile in `folder` and everything below it.
     public func pinFolder(_ folder: URL, to profile: Profile) {
-        pinResult = nil
         do {
-            if let current = try FolderPin.read(in: folder), current != profile.name {
+            // Changing it in the list is a decision; adding a folder that
+            // turns out to have a pin already may be a mistake.
+            if let current = try FolderPin.read(in: folder), current != profile.name,
+                !pinnedFolders.contains(where: { $0.folder.path == folder.path })
+            {
                 guard
                     confirm(
                         "Change the profile for “\(folder.lastPathComponent)”?",
                         "The folder is pinned to “\(current)” now.", button: "Use “\(profile.name)”")
                 else { return }
             }
-            try FolderPin.write(profile.name, in: folder)
-            pinResult = "“\(folder.lastPathComponent)” now uses “\(profile.name)”."
+            try pins.pin(folder, to: profile.name)
         } catch {
             reportError("Couldn’t pin the folder. \(error.localizedDescription)")
         }
+        refreshPinnedFolders()
+    }
+
+    public func unpin(_ pin: PinnedFolder) {
+        do {
+            try pins.unpin(pin.folder)
+            if let hidden = FolderPin.hiddenPin(in: pin.folder) {
+                report(
+                    notice:
+                        "The .claude-profile file was kept. There is more in it than the profile’s name, so the pin in \(hidden.folder.tildePath) does not apply here. Delete the file to use it."
+                )
+            }
+        } catch {
+            reportError("Couldn’t remove the pin. \(error.localizedDescription)")
+        }
+        refreshPinnedFolders()
     }
 
     /// Never claims more than what is known.
@@ -1033,10 +1205,12 @@ public final class AppViewModel {
         }
     }
 
-    /// The window came to the front: things may have changed outside the app.
+    /// The window was opened: things may have changed outside the app.
     public func refreshForWindow() {
         refreshLoginStatuses()
         refreshShellIntegrationState()
+        refreshPinnedFolders()
+        terminal.refreshInstalled()
         surfaces.refreshSoon()
         refreshLaunchAtLogin()
         if syncEnabled { sync.syncNow() }

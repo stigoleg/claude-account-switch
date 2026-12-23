@@ -18,19 +18,21 @@ public struct MenuBarView: View {
             Button("Finish Setup…") { show(.setup) }
         case .healthy, .recoveryRequired, .unsupportedFilesystem:
             Section("Profiles") {
-                ForEach(vm.store.profiles) { profile in
+                ForEach(Array(vm.store.profiles.enumerated()), id: \.element.id) { index, profile in
                     // A toggle in a menu shows the system's own checkmark.
                     Toggle(
                         isOn: Binding(
                             get: { profile.id == vm.store.activeProfileID },
                             set: { _ in vm.requestSwitch(to: profile) })
                     ) {
-                        Image(nsImage: Self.dot(profile))
+                        Image(nsImage: profile.menuDot)
                         Text(profile.name)
-                        if let note = vm.signInNote(for: profile) { Text(note) }
+                        if let note = vm.menuNote(for: profile) { Text(note) }
                     }
-                    .disabled(
-                        vm.isSwitching || health != .healthy || vm.localState(for: profile) == .setupRequired)
+                    .keyboardShortcut(
+                        index < 9 ? KeyboardShortcut(KeyEquivalent(Character("\(index + 1)"))) : nil
+                    )
+                    .disabled(!vm.canSwitch(to: profile))
                 }
             }
         }
@@ -44,11 +46,13 @@ public struct MenuBarView: View {
             .onAppear {
                 vm.surfaces.refreshSoon()
                 vm.refreshFromDisk()
+                vm.refreshPinnedFolders()
             }
         Divider()
 
         Button("Open Claude Desktop") { vm.openClaudeDesktop() }
             .disabled(vm.surfaces.desktop == .notInstalled)
+        OpenClaudeCodeMenu(vm: vm)
 
         Divider()
 
@@ -77,14 +81,5 @@ public struct MenuBarView: View {
         if let sheet { vm.sheet = sheet }
         openWindow(id: "profiles")
         NSApp.activate(ignoringOtherApps: true)
-    }
-
-    /// Menus draw images as they are, without SwiftUI's colors.
-    private static func dot(_ profile: Profile) -> NSImage {
-        NSImage(size: NSSize(width: 12, height: 12), flipped: false) { rect in
-            NSColor(profile.color).setFill()
-            NSBezierPath(ovalIn: rect.insetBy(dx: 1, dy: 1)).fill()
-            return true
-        }
     }
 }

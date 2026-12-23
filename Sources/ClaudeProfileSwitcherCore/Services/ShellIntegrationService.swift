@@ -43,16 +43,28 @@ public struct CLIProfileDispatcherManifest: Codable, Equatable, Sendable {
         return profiles.first { URL(fileURLWithPath: $0.cliPath).standardizedFileURL.path == wanted }
     }
 
-    public func profile(matching rawValue: String) -> Entry? {
+    public func profile(matching rawValue: String) -> Entry? { profiles.matching(rawValue) }
+}
+
+/// What a `.claude-profile` file or a command can refer to.
+protocol NamedProfile {
+    var id: UUID { get }
+    var name: String { get }
+    var aliases: [String] { get }
+}
+
+extension CLIProfileDispatcherManifest.Entry: NamedProfile {}
+extension Profile: NamedProfile {}
+
+extension Collection where Element: NamedProfile {
+    /// By ID, name or earlier name. Nil when more than one matches.
+    func matching(_ rawValue: String) -> Element? {
         let value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let id = UUID(uuidString: value) {
-            return profiles.first { $0.id == id }
+        if let id = UUID(uuidString: value) { return first { $0.id == id } }
+        let matches = filter { profile in
+            ([profile.name] + profile.aliases).contains { $0.caseInsensitiveCompare(value) == .orderedSame }
         }
-        let matches = profiles.filter { entry in
-            entry.name.caseInsensitiveCompare(value) == .orderedSame
-                || entry.aliases.contains { $0.caseInsensitiveCompare(value) == .orderedSame }
-        }
-        return matches.count == 1 ? matches[0] : nil
+        return matches.count == 1 ? matches.first : nil
     }
 }
 
@@ -65,10 +77,13 @@ public struct CLIIntegrationStatus: Equatable, Sendable {
 
     public let shell: Shell
     public let installed: Bool
+    /// False when the user left this shell out.
+    public let wanted: Bool
 
-    public init(shell: Shell, installed: Bool) {
+    public init(shell: Shell, installed: Bool, wanted: Bool = true) {
         self.shell = shell
         self.installed = installed
+        self.wanted = wanted
     }
 }
 
@@ -98,6 +113,11 @@ public final class ShellIntegrationService {
     private let dispatcherSourceOverride: URL?
     private let claudeCandidatesOverride: [URL]?
     private let discovery: ClaudeDiscovery
+    /// Nil in the sandbox, which must not change the real app's settings.
+    private let settings: UserDefaults?
+    /// Shells the user left out. All others get the line.
+    private var skippedShells: Set<CLIIntegrationStatus.Shell>
+    private static let skippedShellsKey = "com.stigole.ClaudeProfileSwitcher.skippedShells"
 
     public init(
         store: ProfileStore,
@@ -109,8 +129,12 @@ public final class ShellIntegrationService {
         fishConfigOverride: URL? = nil,
         dispatcherSourceOverride: URL? = nil,
         claudeCandidatesOverride: [URL]? = nil,
-        discovery: ClaudeDiscovery = .shared
+        discovery: ClaudeDiscovery = .shared,
+        settings: UserDefaults? = nil
     ) {
+        self.settings = settings
+        let skipped = settings?.stringArray(forKey: Self.skippedShellsKey) ?? []
+        self.skippedShells = Set(skipped.compactMap(CLIIntegrationStatus.Shell.init))
         self.store = store
         self.configDirectoryOverride = configDirectoryOverride
         self.zshrcOverride = zshrcOverride
@@ -125,7 +149,11 @@ public final class ShellIntegrationService {
 
     /// `~/.config/claude-profile-switcher/`
     public var configDirectory: URL {
-        configDirectoryOverride
+        configDirectoryOverride ?? Self.configDirectory(testRoot: nil)
+    }
+
+    public static func configDirectory(testRoot: URL?) -> URL {
+        testRoot?.appendingPathComponent("config", isDirectory: true)
             ?? URL(fileURLWithPath: NSHomeDirectory())
             .appendingPathComponent(".config", isDirectory: true)
             .appendingPathComponent("claude-profile-switcher", isDirectory: true)
@@ -146,6 +174,11 @@ public final class ShellIntegrationService {
 
     public var dispatcherURL: URL {
         dispatcherDirectory.appendingPathComponent("claude")
+    }
+
+    /// The `claude-profile` command: the same program under another name.
+    public var profileCommandURL: URL {
+        dispatcherDirectory.appendingPathComponent("claude-profile")
     }
 
     /// `~/.config/claude-profile-switcher/claude-profile.zsh`
@@ -263,6 +296,15 @@ public final class ShellIntegrationService {
         } else {
             try fm.moveItem(at: temporary, to: dispatcherURL)
         }
+        guard !profileCommandIsInstalled else { return }
+        // Also removes a link that leads nowhere, which `fileExists` misses.
+        try? fm.removeItem(at: profileCommandURL)
+        try fm.createSymbolicLink(
+            atPath: profileCommandURL.path, withDestinationPath: dispatcherURL.lastPathComponent)
+    }
+
+    private var profileCommandIsInstalled: Bool {
+        (try? fm.destinationOfSymbolicLink(atPath: profileCommandURL.path)) == dispatcherURL.lastPathComponent
     }
 
     /// True when the installed dispatcher is not the one this app ships.
@@ -271,7 +313,7 @@ public final class ShellIntegrationService {
             let source = dispatcherSourceOverride ?? bundledDispatcherURL(),
             fm.isExecutableFile(atPath: source.path)
         else { return false }
-        return !fm.contentsEqual(atPath: source.path, andPath: dispatcherURL.path)
+        return !fm.contentsEqual(atPath: source.path, andPath: dispatcherURL.path) || !profileCommandIsInstalled
     }
 
     /// App updates replace the bundle only, so bring an already installed
@@ -315,32 +357,58 @@ public final class ShellIntegrationService {
         try writeStartupFile(existing + block, to: zshrcURL)
     }
 
-    /// Production installation for all supported shells. The legacy `install`
-    /// method remains zsh-only for API compatibility and focused unit tests.
+    /// Production installation, for all shells the user has not left out. The
+    /// legacy `install` method remains zsh-only for API compatibility and
+    /// focused unit tests.
     public func installAllSupportedShells() throws {
         try installDispatcher()
         try writeFunctionFile()
         if let error = writeProfilePathsManifest() { throw IntegrationError.manifest(error) }
+        for shell in CLIIntegrationStatus.Shell.allCases where !skippedShells.contains(shell) {
+            try addLine(to: shell)
+        }
+    }
 
-        try installBlock(
-            in: zshrcURL,
-            marker: Self.zshrcMarker,
-            line: Self.zshrcSourceLine)
-        try installBlock(
-            in: bashrcURL,
-            marker: Self.zshrcMarker,
-            line: Self.zshrcSourceLine)
-        let login = bashLoginFileURL
-        try installBlock(
-            in: login,
-            marker: Self.zshrcMarker,
-            // ~/.profile is also read by plain sh, which has no `source`.
-            line: login == profileURL ? Self.pathLine : Self.zshrcSourceLine)
+    /// Include or leave out one shell, now and when Terminal support is
+    /// installed again later.
+    public func setShell(_ shell: CLIIntegrationStatus.Shell, on: Bool) throws {
+        if on {
+            skippedShells.remove(shell)
+            try installAllSupportedShells()
+        } else {
+            try removeLine(from: shell)
+            skippedShells.insert(shell)
+        }
+        settings?.set(skippedShells.map(\.rawValue).sorted(), forKey: Self.skippedShellsKey)
+    }
 
-        let fish = fishConfigURL
-        try fm.createDirectory(at: fish.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let fishContents = "# Added by Claude Profile Switcher\n\(Self.fishPathLine)\n"
-        try fishContents.write(to: fish, atomically: true, encoding: .utf8)
+    private func addLine(to shell: CLIIntegrationStatus.Shell) throws {
+        switch shell {
+        case .zsh:
+            try installBlock(in: zshrcURL, marker: Self.zshrcMarker, line: Self.zshrcSourceLine)
+        case .bash:
+            try installBlock(in: bashrcURL, marker: Self.zshrcMarker, line: Self.zshrcSourceLine)
+            let login = bashLoginFileURL
+            try installBlock(
+                in: login,
+                marker: Self.zshrcMarker,
+                // ~/.profile is also read by plain sh, which has no `source`.
+                line: login == profileURL ? Self.pathLine : Self.zshrcSourceLine)
+        case .fish:
+            let fish = fishConfigURL
+            try fm.createDirectory(at: fish.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let fishContents = "# Added by Claude Profile Switcher\n\(Self.fishPathLine)\n"
+            try fishContents.write(to: fish, atomically: true, encoding: .utf8)
+        }
+    }
+
+    /// The startup file that has the line, or would get it.
+    public func startupFile(for shell: CLIIntegrationStatus.Shell) -> URL {
+        switch shell {
+        case .zsh: return zshrcURL
+        case .bash: return bashrcURL
+        case .fish: return fishConfigURL
+        }
     }
 
     /// Write the function file without touching any rc file. Useful for non-zsh
@@ -364,30 +432,39 @@ public final class ShellIntegrationService {
     }
 
     public func uninstallAllSupportedShells() throws {
-        try removeManagedBlock(from: zshrcURL)
-        try removeManagedBlock(from: bashrcURL)
-        for url in bashLoginFiles { try removeManagedBlock(from: url) }
-        // An empty ~/.bash_profile we created would keep hiding ~/.profile.
-        if !fm.fileExists(atPath: backupURL(for: bashProfileURL).path),
-            let rest = try? String(contentsOf: bashProfileURL, encoding: .utf8),
-            rest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        {
-            try fm.removeItem(at: bashProfileURL)
-        }
-        if fm.fileExists(atPath: fishConfigURL.path) {
-            try fm.removeItem(at: fishConfigURL)
+        for shell in CLIIntegrationStatus.Shell.allCases { try removeLine(from: shell) }
+    }
+
+    private func removeLine(from shell: CLIIntegrationStatus.Shell) throws {
+        switch shell {
+        case .zsh:
+            try removeManagedBlock(from: zshrcURL)
+        case .bash:
+            try removeManagedBlock(from: bashrcURL)
+            for url in bashLoginFiles { try removeManagedBlock(from: url) }
+            // An empty ~/.bash_profile we created would keep hiding ~/.profile.
+            if !fm.fileExists(atPath: backupURL(for: bashProfileURL).path),
+                let rest = try? String(contentsOf: bashProfileURL, encoding: .utf8),
+                rest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                try fm.removeItem(at: bashProfileURL)
+            }
+        case .fish:
+            if fm.fileExists(atPath: fishConfigURL.path) { try fm.removeItem(at: fishConfigURL) }
         }
     }
 
     public func integrationStatuses() -> [CLIIntegrationStatus] {
         let lines = [Self.zshrcSourceLine, Self.pathLine]
-        return [
-            CLIIntegrationStatus(shell: .zsh, installed: file(zshrcURL, runs: lines)),
-            CLIIntegrationStatus(
-                shell: .bash,
-                installed: ([bashrcURL] + bashLoginFiles).contains { file($0, runs: lines) }),
-            CLIIntegrationStatus(shell: .fish, installed: file(fishConfigURL, runs: [Self.fishPathLine])),
-        ]
+        return CLIIntegrationStatus.Shell.allCases.map { shell in
+            let installed =
+                switch shell {
+                case .zsh: file(zshrcURL, runs: lines)
+                case .bash: ([bashrcURL] + bashLoginFiles).contains { file($0, runs: lines) }
+                case .fish: file(fishConfigURL, runs: [Self.fishPathLine])
+                }
+            return CLIIntegrationStatus(shell: shell, installed: installed, wanted: !skippedShells.contains(shell))
+        }
     }
 
     /// Bash reads only the first login file it finds. Versions up to 2.0.0

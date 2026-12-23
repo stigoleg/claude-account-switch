@@ -174,33 +174,71 @@ final class SignInFlowTests: XCTestCase {
         XCTAssertFalse(phases.contains(.done))
     }
 
-    // MARK: - Terminal script helpers (pure)
+    // MARK: - Running a command in a terminal window
 
-    func testCLILoginScriptQuotesPath() {
-        let script = ProfileManager.cliLoginScript(
-            claudePath: URL(fileURLWithPath: "/Users/o'brien/my bin/claude"),
-            configDirectory: URL(fileURLWithPath: "/Users/o'brien/Profiles/Work Account"))
-        // Shell-quoted inside an AppleScript string literal.
-        XCTAssertTrue(
-            script.contains(#"'/Users/o'\\''brien/my bin/claude' auth login"#),
-            "unexpected script: \(script)")
-        XCTAssertTrue(script.contains("tell application \"Terminal\""))
-        XCTAssertTrue(script.contains("CLAUDE_CONFIG_DIR="))
-        XCTAssertTrue(script.contains("Work Account"))
+    func testTerminalScriptKeepsEveryWordInAllShells() throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let fm = FileManager.default
+        let folder = tmp.appendingPathComponent("o'brien \"x\" $HOME", isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let tool = folder.appendingPathComponent("tool")
+        try "#!/bin/sh\n{ pwd; echo \"$KEY\"; printf '%s\\n' \"$@\"; } > \"$OUT\"\n"
+            .write(to: tool, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        let words = ["two words", "it's", "$HOME `date` \\", "--flag"]
+        // What people have in their startup files must not get in the way.
+        for name in [".zshrc", ".zprofile", ".bash_profile"] {
+            try "cd /\nexit 3\n".write(to: tmp.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        }
+
+        let shells = ["/bin/zsh", "/bin/bash", "/opt/homebrew/bin/fish"].filter(fm.isExecutableFile)
+        for shell in shells {
+            let out = tmp.appendingPathComponent("out")
+            let file = tmp.appendingPathComponent("run.command")
+            try TerminalLauncher.script([tool.path] + words, environment: ["KEY": "a 'b'"], in: folder)
+                .write(to: file, atomically: true, encoding: .utf8)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = [file.path]
+            process.environment = ["HOME": tmp.path, "SHELL": shell, "OUT": out.path, "PATH": "/usr/bin:/bin"]
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            process.waitUntilExit()
+
+            XCTAssertEqual(
+                try String(contentsOf: out, encoding: .utf8),
+                ([folder.path, "a 'b'"] + words).joined(separator: "\n") + "\n", shell)
+            XCTAssertFalse(fm.fileExists(atPath: file.path), "the file deletes itself")
+            try fm.removeItem(at: out)
+        }
     }
 
-    func testMapOSAScriptFailure() {
-        XCTAssertNil(ProfileManager.mapOSAScriptFailure(status: 0, stderr: ""))
-        XCTAssertEqual(
-            ProfileManager.mapOSAScriptFailure(
-                status: 1, stderr: "execution error: Not authorized to send Apple events to Terminal. (-1743)"),
-            .terminalAutomationDenied)
-        XCTAssertEqual(
-            ProfileManager.mapOSAScriptFailure(status: 1, stderr: "some other failure"),
-            .terminalLaunchFailed("some other failure"))
-        XCTAssertEqual(
-            ProfileManager.mapOSAScriptFailure(status: 3, stderr: "  "),
-            .terminalLaunchFailed("osascript exited with status 3"))
+    func testTerminalLauncherOpensTheChosenAppAndExplainsFailure() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        var opened: [(URL, String)] = []
+        let launcher = TerminalLauncher(configDirectory: tmp, settings: nil) { file, app in
+            opened.append((file, app.id))
+            if opened.count == 2 { throw CocoaError(.fileNoSuchFile) }
+        }
+        XCTAssertEqual(launcher.selected.name, "Terminal")
+        launcher.selected = TerminalLauncher.supported[1]
+        try await launcher.run(["/usr/bin/true"])
+        let file = try XCTUnwrap(opened.first)
+        XCTAssertEqual(file.1, "com.mitchellh.ghostty")
+        XCTAssertEqual(file.0.pathExtension, "command")
+        XCTAssertTrue(file.0.lastPathComponent.hasPrefix("Claude Code "), "Ghostty shows it in a question")
+        let permissions = try FileManager.default.attributesOfItem(atPath: file.0.path)[.posixPermissions] as? Int
+        XCTAssertEqual(permissions, 0o700)
+        do {
+            try await launcher.run(["/usr/bin/true"])
+            XCTFail("expected an error")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.hasPrefix("Couldn’t start Claude Code in Ghostty."))
+        }
     }
 
     // MARK: - helpers

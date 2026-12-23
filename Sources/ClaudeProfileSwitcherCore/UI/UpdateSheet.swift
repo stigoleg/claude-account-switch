@@ -42,7 +42,7 @@ struct UpdateSheet: View {
             switch vm.updates.activity {
             case .downloading: ProgressLabel("Downloading…")
             case .installing: ProgressLabel("Installing…")
-            case .checking, nil: EmptyView()
+            case .checking, .waitingToRestart, nil: EmptyView()
             }
             Spacer()
             Button(canUpdate && !isInstalling ? "Not Now" : isInstalling ? "Cancel" : "Close", role: .cancel) {

@@ -30,8 +30,6 @@
     <string>14.0</string>
     <key>LSUIElement</key>
     <true/>
-    <key>NSAppleEventsUsageDescription</key>
-    <string>Claude Profile Switcher opens a Terminal window so you can sign in to Claude Code (CLI).</string>
     <key>NSHumanReadableCopyright</key>
     <string>Personal tool — not affiliated with Anthropic.</string>
     <key>NSHighResolutionCapable</key>

@@ -194,6 +194,27 @@ final class ShellIntegrationServiceTests: XCTestCase {
 
     private func text(_ url: URL) throws -> String { try String(contentsOf: url, encoding: .utf8) }
 
+    func testOneShellCanBeLeftOut() throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (service, home, _, _) = try makeHomeService(in: tmp)
+        let bashrc = home.appendingPathComponent(".bashrc")
+        try "alias ll='ls -l'\n".write(to: bashrc, atomically: true, encoding: .utf8)
+        try service.installAllSupportedShells()
+
+        try service.setShell(.bash, on: false)
+        XCTAssertEqual(try text(bashrc), "alias ll='ls -l'\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent(".bash_profile").path))
+        XCTAssertEqual(service.integrationStatuses().map(\.installed), [true, false, true])
+        XCTAssertEqual(service.integrationStatuses().map(\.wanted), [true, false, true])
+
+        // Repair and turning it on again respect the choice.
+        try service.installAllSupportedShells()
+        XCTAssertEqual(service.integrationStatuses().map(\.installed), [true, false, true])
+        try service.setShell(.bash, on: true)
+        XCTAssertTrue(service.integrationStatuses().allSatisfy { $0.installed && $0.wanted })
+    }
+
     func testInstallUsesTheLoginFileBashAlreadyReads() throws {
         for name in [".profile", ".bash_login"] {
             let (tmp, cleanup) = try TestSupport.makeTempDirectory()
