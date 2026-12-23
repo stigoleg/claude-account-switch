@@ -56,6 +56,7 @@ struct SignInSheet: View {
                 .keyboardShortcut(.cancelAction)
             if hasDesktop, hasTerminal, !status.desktop.isSignedIn, !status.cli.isSignedIn {
                 Button("Sign In to Both") { signIn(.both) }
+                    .buttonStyle(MainButtonStyle())
                     .keyboardShortcut(.defaultAction)
             }
         }

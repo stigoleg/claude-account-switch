@@ -23,16 +23,17 @@ final class ProfileThemeTests: XCTestCase {
                     let frame = [theme.frameTop, theme.frameBottom, theme.selection]
                     if !increased {
                         XCTAssertGreaterThanOrEqual(theme.button.contrast(with: theme.card), 3, "button shape, \(hex)")
+                        XCTAssertGreaterThanOrEqual(theme.button.contrast(with: theme.sheet), 3, "button shape, \(hex)")
                     }
                     let pairs: [(String, ThemeColor, [ThemeColor], Double)] = [
                         ("text on the frame", theme.onFrame, frame, text),
                         ("small text on the frame", theme.onFrameSecondary, frame, text),
-                        ("tint", theme.tint, [theme.page, theme.card], text),
-                        ("button", .white, [theme.button], text),
-                        ("circle", theme.mark, [theme.page, theme.card], shape),
+                        ("tint", theme.tint, [theme.page, theme.card, theme.sheet], text),
+                        ("button", .white, [theme.button], increased ? 7 : 4),
+                        ("circle", theme.mark, [theme.page, theme.card, theme.sheet], shape),
                         ("circle on the frame", theme.frameMark, frame, shape),
                         ("letter in the circle", theme.onMark, [theme.mark], 3),
-                        ("text on the page", dark ? .white : .black, [theme.page, theme.card], 12),
+                        ("text on the page", dark ? .white : .black, [theme.page, theme.card, theme.sheet], 12),
                     ]
                     for (name, color, backgrounds, ratio) in pairs {
                         for background in backgrounds {
@@ -77,6 +78,7 @@ final class ProfileThemeTests: XCTestCase {
                 let theme = ProfileTheme(hex: hex, dark: dark)
                 XCTAssertEqual(theme.page.chroma, 0)
                 XCTAssertEqual(theme.card.chroma, 0)
+                XCTAssertEqual(theme.sheet.chroma, 0)
                 for frame in [theme.frameTop, theme.frameBottom] {
                     XCTAssertLessThan(theme.page.contrast(with: frame), 1.35, "\(hex)\(dark ? ", dark" : "")")
                 }

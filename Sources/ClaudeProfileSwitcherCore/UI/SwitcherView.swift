@@ -52,7 +52,7 @@ struct SwitcherView: View {
             Rectangle().fill(.primary.opacity(0.1)).frame(height: 1).padding(.vertical, 6).padding(.horizontal, 10)
             FrameButton("Open Claude Desktop", symbol: "macwindow") { model.perform(.openDesktop) }
                 .disabled(vm.surfaces.desktop == .notInstalled)
-            OpenClaudeCodeMenu(vm: vm, isRow: true)
+            OpenClaudeCodeMenu(vm: vm, look: .row)
             if let update = vm.updates.available {
                 FrameButton("Update to Version \(update.version.description)…", symbol: "arrow.down.circle") {
                     model.perform(.update)

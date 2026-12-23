@@ -33,6 +33,7 @@ struct UpdateSheet: View {
         .frame(width: 460)
         // Grow with the content instead of squeezing the text.
         .fixedSize(horizontal: false, vertical: true)
+        .modifier(SheetBackground())
         .interactiveDismissDisabled(isInstalling)
     }
 
@@ -55,6 +56,7 @@ struct UpdateSheet: View {
             .disabled(vm.updates.activity == .installing)
             if canUpdate {
                 Button("Update and Restart") { vm.installUpdate() }
+                    .buttonStyle(MainButtonStyle())
                     .keyboardShortcut(.defaultAction)
                     .disabled(vm.updates.activity != nil || vm.isSwitching)
             }

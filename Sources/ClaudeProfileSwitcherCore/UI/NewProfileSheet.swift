@@ -38,6 +38,7 @@ struct NewProfileSheet: View {
             Button("Cancel", role: .cancel) { vm.sheet = nil }
                 .keyboardShortcut(.cancelAction)
             Button("Create", action: create)
+                .buttonStyle(MainButtonStyle())
                 .keyboardShortcut(.defaultAction)
                 .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
         }

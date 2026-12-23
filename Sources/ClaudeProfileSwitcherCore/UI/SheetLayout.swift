@@ -38,6 +38,7 @@ struct SheetLayout<Content: View, Buttons: View>: View {
                 .formStyle(.grouped)
                 .scrollDisabled(true)
                 .scrollContentBackground(.hidden)
+                .toggleStyle(FlatSwitchStyle())
 
             HStack(spacing: 8) { buttons }
                 .padding([.horizontal, .bottom], 20)
@@ -45,7 +46,15 @@ struct SheetLayout<Content: View, Buttons: View>: View {
         .frame(width: width)
         // Grow with the content instead of squeezing the text.
         .fixedSize(horizontal: false, vertical: true)
+        .modifier(SheetBackground())
     }
+}
+
+/// The standard one takes on the colors of the wallpaper in Dark Mode.
+struct SheetBackground: ViewModifier {
+    @Environment(\.theme) private var theme
+
+    func body(content: Content) -> some View { content.presentationBackground(theme.sheet.color) }
 }
 
 /// Something is running, next to the buttons.

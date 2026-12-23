@@ -99,7 +99,7 @@ struct ProfilePage: View {
                     .accessibilityLabel("Switch to \(profile.name)")
             }
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(MainButtonStyle())
         .controlSize(.large)
         .disabled(vm.isSwitching)
     }
@@ -294,7 +294,7 @@ private struct ProfileFolders: View {
             HStack {
                 Button("Pin a Folder…", action: add)
                 Spacer(minLength: 8)
-                OpenClaudeCodeMenu(vm: vm, profile: profile).fixedSize()
+                OpenClaudeCodeMenu(vm: vm, profile: profile, look: .button).fixedSize()
             }
             .padding(.top, pins.isEmpty ? 0 : 4)
         }
@@ -374,6 +374,7 @@ struct ProfileEditor: View {
                 Button("Cancel", role: .cancel, action: cancel)
                     .keyboardShortcut(.cancelAction)
                 Button("Done", action: save)
+                    .buttonStyle(MainButtonStyle())
                     .keyboardShortcut(.defaultAction)
             }
             ProfileColorPicker(hex: profile.colorHex) { vm.setColor(profile, hex: $0) }

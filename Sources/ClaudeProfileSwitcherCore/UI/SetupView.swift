@@ -81,7 +81,7 @@ struct SetupView: View {
                     .keyboardShortcut(.cancelAction)
                     .disabled(vm.isSwitching)
                 Button(isTurningOn(setup) ? "Turn On" : "Set Up") { vm.performSetup(profileName: name) }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(MainButtonStyle())
                     .keyboardShortcut(.defaultAction)
                     .disabled(
                         vm.isSwitching

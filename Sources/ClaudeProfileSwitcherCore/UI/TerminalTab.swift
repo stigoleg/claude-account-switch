@@ -100,8 +100,6 @@ struct TerminalTab: View {
                 // A switch with a hidden label can't be pressed with VoiceOver.
                 Toggle("", isOn: Binding(get: { status.installed }, set: { vm.setShell(status.shell, on: $0) }))
                     .accessibilityLabel(name)
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
             }
         } label: {
             Text(name)
