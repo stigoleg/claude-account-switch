@@ -146,7 +146,7 @@ struct MainButtonStyle: ButtonStyle {
         // Gray in a window in the background, like the buttons next to it.
         let isColored = isEnabled && window != .inactive
         configuration.label
-            .foregroundStyle(isColored ? .white : .primary)
+            .foregroundStyle(isColored ? theme.onButton.color : .primary)
             .opacity(isEnabled ? 1 : 0.4)
             .padding(.horizontal, controlSize == .large ? 12 : 9)
             .frame(minHeight: controlSize == .large ? 28 : 20)

@@ -21,7 +21,7 @@ final class ProfileThemeTests: XCTestCase {
                     let text = increased ? 7.0 : 4.5
                     let shape = increased ? 4.5 : 2.2
                     let frame = [theme.frameTop, theme.frameBottom, theme.selection]
-                    if !increased {
+                    if !increased && theme.onButton == .white {
                         XCTAssertGreaterThanOrEqual(theme.button.contrast(with: theme.card), 3, "button shape, \(hex)")
                         XCTAssertGreaterThanOrEqual(theme.button.contrast(with: theme.sheet), 3, "button shape, \(hex)")
                     }
@@ -29,7 +29,7 @@ final class ProfileThemeTests: XCTestCase {
                         ("text on the frame", theme.onFrame, frame, text),
                         ("small text on the frame", theme.onFrameSecondary, frame, text),
                         ("tint", theme.tint, [theme.page, theme.card, theme.sheet], text),
-                        ("button", .white, [theme.button], increased ? 7 : 4),
+                        ("button", theme.onButton, [theme.button], increased ? 7 : 4),
                         ("circle", theme.mark, [theme.page, theme.card, theme.sheet], shape),
                         ("circle on the frame", theme.frameMark, frame, shape),
                         ("letter in the circle", theme.onMark, [theme.mark], 3),

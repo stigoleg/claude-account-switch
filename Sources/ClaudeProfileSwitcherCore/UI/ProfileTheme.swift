@@ -25,6 +25,7 @@ struct ProfileTheme: Equatable {
     /// Symbols and small text in the profile's color.
     let tint: ThemeColor
     let button: ThemeColor
+    let onButton: ThemeColor
 
     /// While there is no active profile.
     static let brand = "#D97757"
@@ -62,13 +63,20 @@ struct ProfileTheme: Equatable {
         mark = base.readable(on: [page, card, sheet], ratio: shape)
         onMark = mark.contrast(with: .white) >= max(shape, 3) ? .white : .black
         tint = base.readable(on: [page, card, sheet], ratio: text)
+        guard onMark == .white || increasedContrast else {
+            // Orange and yellow would turn brown with white text.
+            button = mark
+            onButton = .black
+            return
+        }
         // White text on it, as readable as on Apple's own blue, and it must stand
         // out from what is behind it. With Increase Contrast nothing does both,
         // and the button has a border.
-        let onButton = increasedContrast ? 7.0 : 4.0
+        let ratio = increasedContrast ? 7.0 : 4.0
         let behind = sheet
-        let both = base.readable { $0.contrast(with: .white) >= onButton && $0.contrast(with: behind) >= 3 }
-        button = both ?? base.readable(on: [.white], ratio: onButton)
+        let both = base.readable { $0.contrast(with: .white) >= ratio && $0.contrast(with: behind) >= 3 }
+        button = both ?? base.readable(on: [.white], ratio: ratio)
+        onButton = .white
     }
 }
 
