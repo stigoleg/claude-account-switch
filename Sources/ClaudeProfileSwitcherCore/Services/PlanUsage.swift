@@ -76,13 +76,15 @@ public struct PlanUsage: Equatable, Sendable {
 /// Why there are no limits to show. The status line of the shared Claude setup
 /// saves them, with jq.
 enum MissingLimits {
-    case needsSetup, needsUpdate, needsJQ, waiting
+    case needsSetup, needsUpdate, needsJQ, otherStatusLine, waiting
 
     var text: String {
         switch self {
         case .needsSetup: return "Add the shared Claude setup to see how much is left of your limits."
         case .needsUpdate: return "Update the shared Claude setup to see how much is left of your limits."
         case .needsJQ: return "Install jq with “brew install jq” to see how much is left of your limits."
+        case .otherStatusLine:
+            return "Your limits come from the status line in the shared Claude setup. This profile uses another one."
         case .waiting:
             return
                 "Your limits show after your next message in Claude Code in a terminal, with a Pro, Max or Ultra account."
@@ -93,7 +95,7 @@ enum MissingLimits {
         switch self {
         case .needsSetup: return "Add…"
         case .needsUpdate: return "Update…"
-        case .needsJQ, .waiting: return nil
+        case .needsJQ, .otherStatusLine, .waiting: return nil
         }
     }
 }

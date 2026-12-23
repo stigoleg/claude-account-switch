@@ -46,16 +46,22 @@ actor TokenCounter {
     }
 
     private var histories: [URL: History] = [:]
+    private var lastCount = Date.distantPast
     private let period: TimeInterval = 7 * 24 * 60 * 60
 
     /// `folders` are the profiles' Claude Code folders.
     func count(in folders: [URL], now: Date = .now) -> [URL: TokenUsage] {
+        // With the clock ahead, too much was old and is gone from the count.
+        if now < lastCount.addingTimeInterval(-60 * 60) { histories = [:] }
+        lastCount = now
         histories = histories.filter { folders.contains($0.key) }
         let start = now.addingTimeInterval(-period)
         let midnight = Calendar.current.startOfDay(for: now)
         return folders.reduce(into: [:]) { result, folder in
             var history = histories[folder] ?? History()
-            read(folder.appendingPathComponent("projects", isDirectory: true), since: start, into: &history)
+            // It can be a link, so that several profiles share their sessions.
+            let projects = folder.appendingPathComponent("projects", isDirectory: true).resolvingSymlinksInPath()
+            read(projects, since: start, into: &history)
             history.messages = history.messages.filter { $0.value.date >= start }
             histories[folder] = history
             var usage = TokenUsage()
@@ -68,18 +74,21 @@ actor TokenCounter {
     }
 
     private func read(_ projects: URL, since start: Date, into history: inout History) {
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
+        let keys: Set<URLResourceKey> = [
+            .isRegularFileKey, .contentModificationDateKey, .fileSizeKey, .fileIdentifierKey,
+        ]
         let files = FileManager.default.enumerator(at: projects, includingPropertiesForKeys: Array(keys))
         while let file = files?.nextObject() as? URL {
             guard file.pathExtension == "jsonl", let values = try? file.resourceValues(forKeys: keys),
                 values.isRegularFile == true, let changed = values.contentModificationDate, changed >= start,
                 let size = values.fileSize
             else { continue }
-            var position = history.read[file.path] ?? 0
-            // Someone replaced it; what was counted is recognized again.
+            // One that was replaced is read again; what was counted is recognized.
+            let key = "\(values.fileIdentifier ?? 0) \(file.path)"
+            var position = history.read[key] ?? 0
             if UInt64(size) < position { position = 0 }
             guard UInt64(size) > position else { continue }
-            history.read[file.path] = read(file, from: position) { line in
+            history.read[key] = read(file, from: position) { line in
                 guard let (id, message) = Self.message(in: line), message.date >= start else { return }
                 history.messages[id] = history.messages[id].map { Self.merge($0, message) } ?? message
             }

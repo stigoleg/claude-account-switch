@@ -118,7 +118,8 @@ final class SwitcherController: NSObject {
 
     private func show(at point: CGPoint, takesFocus: Bool) {
         topLeft = point
-        panel.setFrameTopLeftPoint(point)
+        // With the same content as last time, no new size is reported.
+        placePanel(height: panel.frame.height)
         panel.alphaValue = 0
         if takesFocus { panel.makeKeyAndOrderFront(nil) } else { panel.orderFrontRegardless() }
         NSAnimationContext.runAnimationGroup { context in
@@ -143,9 +144,13 @@ final class SwitcherController: NSObject {
     private func resize(to size: CGSize) {
         guard size.width > 0, size.height > 0 else { return }
         panel.setContentSize(size)
-        panel.setFrameTopLeftPoint(
-            Self.fit(topLeft, height: size.height, screens: NSScreen.screens.map { ($0.frame, $0.visibleFrame) }))
+        placePanel(height: size.height)
         panel.invalidateShadow()
+    }
+
+    private func placePanel(height: CGFloat) {
+        panel.setFrameTopLeftPoint(
+            Self.fit(topLeft, height: height, screens: NSScreen.screens.map { ($0.frame, $0.visibleFrame) }))
     }
 
     /// Higher up when it would reach below the screen, as with many profiles.
@@ -155,7 +160,7 @@ final class SwitcherController: NSObject {
         let middle = topLeft.x + SwitcherView.width / 2
         guard let screen = screens.first(where: { $0.frame.contains(CGPoint(x: middle, y: topLeft.y - 1)) })
         else { return topLeft }
-        let highest = max(topLeft.y, screen.visible.maxY - 5)
+        let highest = max(topLeft.y, min(screen.visible.maxY, screen.frame.maxY - 24) - 5)
         return CGPoint(x: topLeft.x, y: min(max(topLeft.y, screen.visible.minY + 8 + height), highest))
     }
 
@@ -189,6 +194,8 @@ final class SwitcherController: NSObject {
         let asks = vm.asksBeforeSwitching
         if asks { close() }
         guard let switching = vm.requestSwitch(to: profile) else { return close() }
+        // The progress is lower than the list, and stays where the list was.
+        topLeft = CGPoint(x: panel.frame.minX, y: panel.frame.maxY)
         model.progress = profile
         if asks { show(at: topLeft, takesFocus: false) }
         announce("Switching to \(profile.name)")

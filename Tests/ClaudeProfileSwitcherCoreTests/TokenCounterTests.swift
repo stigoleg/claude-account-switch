@@ -85,6 +85,45 @@ final class TokenCounterTests: XCTestCase {
         XCTAssertEqual(later, TokenUsage())
     }
 
+    func testAReplacedFileIsReadFromTheStart() async throws {
+        let (folder, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let counter = TokenCounter()
+        func written() async -> Int? { await counter.count(in: [folder], now: now)[folder]?.today.written }
+        let file = try save(line("a", at: now, output: 1), "p/s", in: folder)
+        var count = await written()
+        XCTAssertEqual(count, 1)
+        // As a sync tool does it: a new file, already longer than the old one.
+        let text = line("b", at: now, output: 10) + line("c", at: now, output: 100) + line("d", at: now, output: 1_000)
+        try Data(text.utf8).write(to: file, options: .atomic)
+        count = await written()
+        XCTAssertEqual(count, 1_111)
+    }
+
+    func testCountsAgainAfterTheClockWasWrong() async throws {
+        let (folder, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let counter = TokenCounter()
+        _ = try save(line("a", at: now, output: 3), "p/s", in: folder)
+        for (days, expected) in [(0.0, 3), (30, 0), (0, 3)] {
+            let usage = await counter.count(in: [folder], now: now.addingTimeInterval(days * 86_400))[folder]
+            XCTAssertEqual(usage?.lastSevenDays.written, expected)
+        }
+    }
+
+    func testSessionsCanBeSharedWithALink() async throws {
+        let (folder, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (shared, profile) = (folder.appendingPathComponent("shared"), folder.appendingPathComponent("1"))
+        _ = try save(line("a", at: now, output: 6), "p/s", in: shared)
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: profile.appendingPathComponent("projects"),
+            withDestinationURL: shared.appendingPathComponent("projects"))
+        let usage = await TokenCounter().count(in: [profile], now: now)[profile]
+        XCTAssertEqual(usage?.today.written, 6)
+    }
+
     func testUnknownAndDamagedLinesAreSkipped() async throws {
         let (folder, cleanup) = try TestSupport.makeTempDirectory()
         defer { cleanup() }

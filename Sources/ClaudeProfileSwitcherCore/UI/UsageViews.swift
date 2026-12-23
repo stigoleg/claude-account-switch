@@ -72,7 +72,7 @@ struct UsageCard: View {
             Spacer(minLength: 8)
             if let button = reason.button {
                 Button(button) { vm.sheet = .sharedSetup(profile) }
-                    .accessibilityLabel("\(button) The shared Claude setup")
+                    .accessibilityLabel("\(button.dropLast()) the shared Claude setup")
                     .disabled(!canChange || !vm.sharedConfig.isAvailable)
             }
         }
@@ -161,7 +161,7 @@ struct PanelUsage: View {
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             if let button = reason.button {
-                Button(button, action: onSetup).accessibilityLabel("\(button) The shared Claude setup")
+                Button(button, action: onSetup).accessibilityLabel("\(button.dropLast()) the shared Claude setup")
             }
         }
     }

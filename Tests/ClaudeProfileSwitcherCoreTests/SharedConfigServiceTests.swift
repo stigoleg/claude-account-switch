@@ -90,6 +90,7 @@ final class SharedConfigServiceTests: XCTestCase {
         XCTAssertEqual(settings["model"] as? String, "opus")
         XCTAssertEqual(settings["fallbackModel"] as? [String], ["sonnet"])
         XCTAssertEqual((settings["statusLine"] as? [String: Any])?["command"] as? String, "\(shared)/statusline.sh")
+        XCTAssertTrue(h.service.usesSharedStatusLine(profileID: h.profileID))
         let entries = preToolUse(settings)
         XCTAssertEqual(entries.count, 1)
         XCTAssertEqual(entries.first?["matcher"] as? String, "Agent|Task")
@@ -97,6 +98,10 @@ final class SharedConfigServiceTests: XCTestCase {
         XCTAssertNil(settings["permissions"])
         XCTAssertNil(settings["skipDangerousModePermissionPrompt"])
         XCTAssertEqual(h.service.status(profileID: h.profileID), .installed(yolo: false))
+
+        // Without it, no limits are saved.
+        try writeSettings(settings.merging(["statusLine": ["command": "~/mine.sh"]]) { $1 }, h)
+        XCTAssertFalse(h.service.usesSharedStatusLine(profileID: h.profileID))
     }
 
     func testReinstallIsIdempotent() throws {
