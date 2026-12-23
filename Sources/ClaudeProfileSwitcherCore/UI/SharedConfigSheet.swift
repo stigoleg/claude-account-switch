@@ -28,6 +28,7 @@ public struct SharedConfigSheet: View {
             message: isInstalled
                 ? "Updates every profile that uses the setup."
                 : "Gives Claude Code in “\(profile.name)” a ready-made setup.",
+            orb: Orb(name: profile.name, hex: profile.colorHex, isActive: vm.isActive(profile), size: 48),
             width: 520
         ) {
             Section {

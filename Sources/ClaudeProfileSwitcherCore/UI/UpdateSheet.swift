@@ -12,7 +12,8 @@ struct UpdateSheet: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 8) {
                 if let update {
-                    Text("Claude Profile Switcher \(update.version.description) is available").font(.headline)
+                    Text("Claude Profile Switcher \(update.version.description) is available").font(
+                        .friendly(.title3, .bold))
                     Text(
                         "You have version \(vm.updates.currentVersion?.description ?? "–"). The app closes and opens again. Your profiles and sign-ins stay as they are, and Claude keeps running."
                     )
@@ -20,7 +21,7 @@ struct UpdateSheet: View {
                     .foregroundStyle(.secondary)
                     Link("See What’s New…", destination: update.page).font(.callout)
                 } else {
-                    Text("You have the latest version").font(.headline)
+                    Text("You have the latest version").font(.friendly(.title3, .bold))
                 }
                 if let problem = vm.updates.problem { ProblemLabel(problem).font(.callout) }
                 buttons(canUpdate: update != nil).padding(.top, 8)

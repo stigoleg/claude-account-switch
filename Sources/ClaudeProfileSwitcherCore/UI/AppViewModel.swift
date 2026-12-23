@@ -460,6 +460,13 @@ public final class AppViewModel {
     /// What setup will do, or nil when it can't run.
     public var plannedSetup: ProfileManager.Setup? { try? manager.plannedSetup() }
 
+    /// The color of the first profile. The window has it while it is chosen.
+    var setupColor: String {
+        get { chosenSetupColor ?? store.unusedColor() }
+        set { chosenSetupColor = newValue }
+    }
+    private var chosenSetupColor: String?
+
     public func performSetup(profileName: String) {
         setupError = nil
         let desktopWasOpen = manager.claudeApp.isClaudeRunning
@@ -476,7 +483,7 @@ public final class AppViewModel {
                 if desktopWasOpen {
                     guard await manager.claudeApp.quitClaude() else { throw ProfileLayoutError.desktopStillRunning }
                 }
-                try await manager.runFirstRunMigrationAsync(profileName: profileName)
+                try await manager.runFirstRunMigrationAsync(profileName: profileName, colorHex: setupColor)
             } catch {
                 setupError = error.localizedDescription
                 // Desktop must not write into folders that still need repair.
@@ -503,8 +510,10 @@ public final class AppViewModel {
     }
 
     /// Throws so the form can show the problem and stay open.
-    public func createProfile(named name: String, installSharedConfig: Bool = false) throws {
-        let profile = try manager.createProfile(name: name)
+    public func createProfile(
+        named name: String, colorHex: String? = nil, installSharedConfig: Bool = false
+    ) throws {
+        let profile = try manager.createProfile(name: name, colorHex: colorHex)
         refreshLoginStatuses()
         if installSharedConfig {
             self.installSharedConfig(profile, yolo: nil, documentSkills: false)
@@ -577,11 +586,17 @@ public final class AppViewModel {
 
     /// The color around everything.
     var frameHex: String {
+        if sheet == .setup {
+            switch plannedSetup {
+            case .convert(let profile), .turnOn(let profile): return profile.colorHex
+            case .adopt, nil: return setupColor
+            }
+        }
         switch layoutHealth {
-        case .turnedOff: return ProfileTheme.off
+        case .healthy: return store.activeProfile?.colorHex ?? ProfileTheme.brand
         case .migrationRequired: return ProfileTheme.brand
-        case .healthy, .recoveryRequired, .unsupportedFilesystem:
-            return store.activeProfile?.colorHex ?? ProfileTheme.brand
+        // No profile is in use.
+        case .turnedOff, .recoveryRequired, .unsupportedFilesystem: return ProfileTheme.off
         }
     }
 

@@ -17,7 +17,8 @@ struct SignInSheet: View {
     var body: some View {
         let status = vm.status(for: profile)
         SheetLayout(
-            "Sign In to “\(profile.name)”", message: "Claude Desktop and Claude Code each have their own sign-in."
+            "Sign In to “\(profile.name)”", message: "Claude Desktop and Claude Code each have their own sign-in.",
+            orb: Orb(name: profile.name, hex: profile.colorHex, isActive: vm.isActive(profile), size: 48)
         ) {
             row("Claude Desktop", symbol: "macwindow", isSignedIn: hasDesktop && status.desktop.isSignedIn, desktopNote)
             {

@@ -54,7 +54,8 @@ public struct CopyConfigSheet: View {
 
     private var configureStep: some View {
         SheetLayout(
-            "Copy Settings to “\(target.name)”", message: "Sign-ins and history are never copied.", width: 520
+            "Copy Settings to “\(target.name)”", message: "Sign-ins and history are never copied.",
+            orb: Orb(name: target.name, hex: target.colorHex, isActive: vm.isActive(target), size: 48), width: 520
         ) {
             Picker("Copy from", selection: $source) {
                 Text("Choose a Profile").tag(Profile?.none)
