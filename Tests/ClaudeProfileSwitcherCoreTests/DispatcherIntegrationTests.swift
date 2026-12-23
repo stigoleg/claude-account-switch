@@ -400,6 +400,18 @@ final class DispatcherIntegrationTests: XCTestCase {
         XCTAssertEqual(pins.all().count, 2, "a folder that is gone can be removed from the list")
     }
 
+    /// Every `claude` that starts in a pinned folder may add it to the list.
+    func testPinsAddedAtTheSameTimeAreAllKept() throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let config = tmp.appendingPathComponent("config")
+        DispatchQueue.concurrentPerform(iterations: 50) { number in
+            let folder = tmp.appendingPathComponent("folder \(number)")
+            try? PinnedFolders(configDirectory: config).remember(folder, "Work")
+        }
+        XCTAssertEqual(PinnedFolders(configDirectory: config).remembered().count, 50)
+    }
+
     func testUnpinningSaysWhenTheParentsPinStaysHidden() throws {
         let harness = try makeHarness()
         defer { harness.cleanup() }
