@@ -1,24 +1,5 @@
 import SwiftUI
 
-/// The profile's color with its first letter, like a contact without a photo.
-struct ProfileIcon: View {
-    let name: String
-    let color: Color
-    var size: CGFloat = 32
-
-    var body: some View {
-        Circle()
-            .fill(color.gradient)
-            .frame(width: size, height: size)
-            .overlay {
-                Text(name.prefix(1).uppercased())
-                    .font(.system(size: size * 0.45, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.white)
-            }
-            .accessibilityHidden(true)
-    }
-}
-
 /// A row of colors to choose from, like the accent color in System Settings.
 struct ProfileColorPicker: View {
     let hex: String

@@ -71,27 +71,14 @@ struct TerminalTab: View {
                 }
             }
 
-            Section {
-                ForEach(vm.pinnedFolders, content: pinned)
-                if vm.pinnedFolders.isEmpty {
-                    Text("No pinned folders").foregroundStyle(.secondary)
-                }
-            } header: {
-                Text("Pinned Folders")
-            } footer: {
-                VStack(alignment: .trailing, spacing: 12) {
-                    footnote(
-                        "`claude` always uses the chosen profile in a pinned folder and everything in it. The pin is a file named `.claude-profile` with the profile’s name on the first line, so you can also make one yourself."
-                            + (vm.terminalState == .off ? " Pins work when profiles in Terminal are on." : ""))
-                    Menu("Add Folder") {
-                        Section("Always use") {
-                            ForEach(vm.store.profiles) { profile in
-                                Button("\(profile.name)…") { addFolder(for: profile) }
-                            }
-                        }
-                    }
-                    .fixedSize()
-                    .disabled(vm.store.profiles.isEmpty)
+            let lost = vm.pinnedFolders.filter { vm.profile(for: $0) == nil }
+            if !lost.isEmpty {
+                Section {
+                    ForEach(lost, content: pinned)
+                } header: {
+                    Text("Folders Without a Profile")
+                } footer: {
+                    footnote("These are pinned to a profile that doesn’t exist, so `claude` can’t start there.")
                 }
             }
         }
@@ -151,14 +138,6 @@ struct TerminalTab: View {
                 .lineLimit(1).truncationMode(.middle)
         }
         .help(pin.folder.tildePath)
-    }
-
-    private func addFolder(for profile: Profile) {
-        guard
-            let folder = chooseFolder(
-                message: "Choose a folder that should always use “\(profile.name)”.", "Pin Folder")
-        else { return }
-        vm.pinFolder(folder, to: profile)
     }
 }
 

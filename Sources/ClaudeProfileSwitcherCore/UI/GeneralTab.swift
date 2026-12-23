@@ -2,7 +2,6 @@ import SwiftUI
 
 struct GeneralTab: View {
     @Bindable var vm: AppViewModel
-    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Form {
@@ -31,7 +30,7 @@ struct GeneralTab: View {
                     ShortcutField(shortcut: vm.shortcut)
                 } label: {
                     Text("Keyboard shortcut")
-                    Text("Shows the list of profiles by the pointer, in any app.")
+                    Text("Shows your profiles in the middle of the screen, in any app.")
                 }
                 if let problem = vm.shortcut.problem {
                     StatusLabel(problem, symbol: "exclamationmark.triangle.fill", color: .orange)
@@ -91,10 +90,7 @@ struct GeneralTab: View {
 
             Section("Help") {
                 LabeledContent {
-                    Button("Diagnose & Repair…") {
-                        openWindow(id: "diagnostics")
-                        NSApp.activate(ignoringOtherApps: true)
-                    }
+                    Button("Diagnose & Repair") { vm.page = .settings(.repair) }
                 } label: {
                     Text("Something not working?")
                     Text(vm.diagnosticsSummary)

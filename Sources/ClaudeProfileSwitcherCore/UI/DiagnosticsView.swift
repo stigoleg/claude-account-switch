@@ -1,16 +1,12 @@
 import SwiftUI
 
-/// The Diagnose & Repair window: what was found, with a repair where there is
+/// Diagnose & Repair in Settings: what was found, with a repair where there is
 /// one, and a plain-text report for support.
-public struct DiagnosticsView: View {
+struct DiagnosticsView: View {
     @Bindable var vm: AppViewModel
-    @Environment(\.openWindow) private var openWindow
+    @Environment(\.theme) private var theme
 
-    public init(vm: AppViewModel) {
-        self._vm = Bindable(wrappedValue: vm)
-    }
-
-    public var body: some View {
+    var body: some View {
         let problems = vm.diagnosticFindings.filter { $0.severity != .ok }
         let passed = vm.diagnosticFindings.filter { $0.severity == .ok }
         Form {
@@ -38,8 +34,7 @@ public struct DiagnosticsView: View {
         }
         .formStyle(.grouped)
         .safeAreaInset(edge: .bottom, spacing: 0) { buttons }
-        .frame(minWidth: 600, maxWidth: 600, minHeight: 420, maxHeight: .infinity)
-        .background(WindowTracker { isOpen in if isOpen { vm.runDiagnostics() } })
+        .onAppear { vm.runDiagnostics() }
     }
 
     private var buttons: some View {
@@ -59,7 +54,7 @@ public struct DiagnosticsView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
-        .background(.windowBackground)
+        .background(theme.page.color)
         .overlay(alignment: .top) { Divider() }
     }
 
@@ -113,10 +108,6 @@ public struct DiagnosticsView: View {
             vm.applyRepair(repair)
             return
         }
-        // Setup is a sheet in the settings window.
-        vm.selectedTab = .profiles
-        openWindow(id: "profiles")
         vm.sheet = .setup
-        NSApp.activate(ignoringOtherApps: true)
     }
 }

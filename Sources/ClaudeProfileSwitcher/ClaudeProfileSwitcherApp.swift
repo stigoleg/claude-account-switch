@@ -4,6 +4,7 @@ import SwiftUI
 
 /// Started by `ClaudeProfileSwitcherEntry` unless `--doctor` was passed.
 struct ClaudeProfileSwitcherApp: App {
+    @NSApplicationDelegateAdaptor private var delegate: AppDelegate
     @State private var vm: AppViewModel
     private let instanceLock: SingleInstanceLock
     private let testMode: Bool
@@ -35,15 +36,16 @@ struct ClaudeProfileSwitcherApp: App {
         } label: {
             menuBarLabel
                 // Setup must not wait for the user to find the menu bar icon.
-                .background(WindowOpener(enabled: testMode || vm.sheet == .setup))
+                .background(WindowOpener(vm: vm, delegate: delegate, opensAtLaunch: testMode || vm.sheet == .setup))
         }
         .menuBarExtraStyle(.menu)
 
-        Window("Settings", id: "profiles") {
+        Window("Claude Profile Switcher", id: "profiles") {
             ProfilesWindow(vm: vm)
         }
-        .windowResizability(.contentSize)
-        .defaultSize(width: 600, height: 640)
+        .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentMinSize)
+        .defaultSize(width: 860, height: 640)
         .commands {
             CommandGroup(replacing: .newItem) {}
             // Strip CMD+Q from app-level menus. The menu bar dropdown still
@@ -51,12 +53,6 @@ struct ClaudeProfileSwitcherApp: App {
             // a form won't terminate the whole app any more.
             CommandGroup(replacing: .appTermination) {}
         }
-
-        Window("Diagnose & Repair", id: "diagnostics") {
-            DiagnosticsView(vm: vm)
-        }
-        .windowResizability(.contentSize)
-        .defaultSize(width: 600, height: 560)
     }
 
     /// The menu bar status item label. `MenuBarExtra` is picky about its
@@ -82,18 +78,31 @@ struct ClaudeProfileSwitcherApp: App {
     }
 }
 
-/// Opens the window once, right after launch.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var onReopen: (() -> Void)?
+
+    /// Someone opened the app in Finder or Spotlight while it is running.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        onReopen?()
+        return false
+    }
+}
+
+/// Lets the rest of the app open the window, and opens it right after launch
+/// when there is a reason to.
 private struct WindowOpener: View {
-    let enabled: Bool
+    let vm: AppViewModel
+    let delegate: AppDelegate
+    let opensAtLaunch: Bool
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Color.clear
             .frame(width: 0, height: 0)
             .task {
-                guard enabled else { return }
-                openWindow(id: "profiles")
-                NSApp.activate(ignoringOtherApps: true)
+                vm.openWindow = { openWindow(id: "profiles") }
+                delegate.onReopen = { vm.showWindow() }
+                if opensAtLaunch { vm.showWindow() }
             }
     }
 }
