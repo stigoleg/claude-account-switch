@@ -4,43 +4,75 @@ import SwiftUI
 struct SetupView: View {
     @Bindable var vm: AppViewModel
     @State private var name = "Personal"
+    @Environment(\.theme) private var theme
 
     var body: some View {
         let setup = vm.plannedSetup
-        VStack(spacing: 24) {
-            VStack(spacing: 10) {
-                Image(nsImage: NSApp.applicationIconImage)
-                    .resizable()
-                    .frame(width: 72, height: 72)
-                    .accessibilityHidden(true)
-                Text(title(setup)).font(.largeTitle).bold()
-                Text(introduction(setup)).foregroundStyle(.secondary)
-            }
-            .multilineTextAlignment(.center)
-
-            VStack(alignment: .leading, spacing: 16) {
-                point(
-                    "externaldrive.badge.checkmark", "Your data is safe",
-                    "Your Claude data is backed up first. Nothing is deleted.")
-                point(
-                    "terminal", "Works in Terminal",
-                    "A line is added to your shell startup files, so that claude uses the right profile. Close open Claude Code sessions before you continue."
-                )
-                point(
-                    "person.badge.key", "One more sign-in",
-                    "Each profile has its own, so you sign in to Claude Code again. Claude Desktop stays signed in.")
-            }
-
-            if setup == .adopt {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Name of your first profile").accessibilityHidden(true)
-                    TextField("Name of your first profile", text: $name)
-                        .textFieldStyle(.roundedBorder)
-                        .controlSize(.large)
+        // The shape of the window that follows, so that it feels like one place.
+        HStack(spacing: 0) {
+            welcome(setup).frame(width: 290)
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        if setup == .adopt { firstProfile }
+                        points
+                    }
+                    .padding(28)
                 }
+                .scrollBounceBehavior(.basedOnSize)
+                buttons(setup).padding([.horizontal, .bottom], 28).padding(.top, 12)
             }
-            if let problem = vm.setupError { ProblemLabel(problem) }
+            .modifier(Paper())
+            .padding([.vertical, .trailing], 8)
+        }
+    }
 
+    private func welcome(_ setup: ProfileManager.Setup?) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Orb(
+                name: orbName(setup), hex: vm.frameHex, isActive: true, size: 96,
+                ring: vm.isSwitching ? .busy : .none, onFrame: true
+            )
+            .reportsPosition(when: true)
+            .padding(.bottom, 8)
+            Text(title(setup)).font(.friendly(.largeTitle, .bold)).foregroundStyle(theme.onFrame.color)
+                .accessibilityAddTraits(.isHeader)
+            Text(introduction(setup)).font(.title3).foregroundStyle(theme.onFrameSecondary.color)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 28)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    }
+
+    private var firstProfile: some View {
+        Card(spacing: 12) {
+            CardHeader("Your first profile")
+            TextField("Name of your first profile", text: $name, prompt: Text("Name"))
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.large)
+            ProfileColorPicker(hex: vm.setupColor) { vm.setupColor = $0 }
+        }
+        .disabled(vm.isSwitching)
+    }
+
+    private var points: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            point(
+                "externaldrive.badge.checkmark", "Your data is safe",
+                "Your Claude data is backed up first. Nothing is deleted.")
+            point(
+                "terminal", "Works in Terminal",
+                "A line is added to your shell startup files, so that claude uses the right profile. Close open Claude Code sessions before you continue."
+            )
+            point(
+                "person.badge.key", "One more sign-in",
+                "Each profile has its own, so you sign in to Claude Code again. Claude Desktop stays signed in.")
+        }
+    }
+
+    private func buttons(_ setup: ProfileManager.Setup?) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let problem = vm.setupError { ProblemLabel(problem) }
             HStack(spacing: 8) {
                 if vm.isSwitching { ProgressLabel("Backing up and setting up…") }
                 Spacer()
@@ -48,6 +80,7 @@ struct SetupView: View {
                     .keyboardShortcut(.cancelAction)
                     .disabled(vm.isSwitching)
                 Button(isTurningOn(setup) ? "Turn On" : "Set Up") { vm.performSetup(profileName: name) }
+                    .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(
                         vm.isSwitching
@@ -55,11 +88,13 @@ struct SetupView: View {
             }
             .controlSize(.large)
         }
-        .padding(28)
-        .frame(width: 480)
-        // Grow with the content instead of squeezing the text.
-        .fixedSize(horizontal: false, vertical: true)
-        .interactiveDismissDisabled(vm.isSwitching)
+    }
+
+    private func orbName(_ setup: ProfileManager.Setup?) -> String {
+        switch setup {
+        case .convert(let profile), .turnOn(let profile): return profile.name
+        case .adopt, nil: return name.trimmingCharacters(in: .whitespaces)
+        }
     }
 
     private func isTurningOn(_ setup: ProfileManager.Setup?) -> Bool {
@@ -95,7 +130,7 @@ struct SetupView: View {
                 .frame(width: 36)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.headline)
+                Text(title).font(.friendly(.headline))
                 Text(text).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }

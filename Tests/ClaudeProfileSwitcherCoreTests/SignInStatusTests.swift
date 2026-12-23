@@ -168,6 +168,10 @@ final class SignInStatusTests: XCTestCase {
         XCTAssertEqual(vm.sheet, .setup, "setup opens by itself on first launch")
         XCTAssertEqual(vm.plannedSetup, .adopt)
 
+        XCTAssertEqual(vm.frameHex, vm.store.unusedColor())
+        vm.setupColor = "#123456"
+        XCTAssertEqual(vm.frameHex, "#123456", "the window shows the color while it is chosen")
+
         vm.performSetup(profileName: "  ")
         await eventually("problem shown in the sheet") { vm.setupError != nil && !vm.isSwitching }
         XCTAssertEqual(vm.sheet, .setup)
@@ -176,6 +180,8 @@ final class SignInStatusTests: XCTestCase {
         await eventually("sign-in sheet") { vm.sheet != .setup }
         let active = try XCTUnwrap(vm.store.activeProfile)
         XCTAssertEqual(active.name, "Private")
+        XCTAssertEqual(active.colorHex, "#123456")
+        XCTAssertEqual(vm.frameHex, "#123456")
         XCTAssertEqual(vm.sheet?.id, WindowSheet.signIn(active).id)
         XCTAssertNil(vm.setupError)
     }
@@ -248,6 +254,7 @@ final class SignInStatusTests: XCTestCase {
         try FileManager.default.createDirectory(at: desktop, withIntermediateDirectories: true)
         vm.refreshForWindow()
         XCTAssertNotEqual(vm.layoutHealth, .healthy)
+        XCTAssertEqual(vm.frameHex, ProfileTheme.off, "no profile is in use")
 
         vm.runDiagnostics()
         await eventually("finding") { vm.diagnosticFindings.contains { $0.repair == .useCurrentDesktop } }
@@ -317,8 +324,9 @@ final class SignInStatusTests: XCTestCase {
         let (vm, first) = try await makeViewModel(in: tmp)
         XCTAssertEqual(vm.shownPage, .profile(first.id), "the active one, without a choice")
 
-        try vm.createProfile(named: "Work")
+        try vm.createProfile(named: "Work", colorHex: "#654321")
         let work = try XCTUnwrap(vm.store.profiles.last)
+        XCTAssertEqual(work.colorHex, "#654321")
         XCTAssertEqual(vm.shownPage, .profile(work.id), "a new one is shown at once")
         XCTAssertEqual(vm.frameHex, first.colorHex, "looking at another doesn't change the frame")
         XCTAssertTrue(vm.isActive(first))

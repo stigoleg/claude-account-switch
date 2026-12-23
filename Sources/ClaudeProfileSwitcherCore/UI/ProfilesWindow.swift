@@ -81,7 +81,6 @@ public struct ProfilesWindow: View {
 /// The white (or almost black) sheet of paper on the colored frame.
 private struct Page: View {
     @Bindable var vm: AppViewModel
-    @Environment(\.theme) private var theme
 
     var body: some View {
         Group {
@@ -95,10 +94,19 @@ private struct Page: View {
             case nil: NoProfiles(vm: vm)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(theme.page.color)
-        .clipShape(.rect(cornerRadius: 12, style: .continuous))
-        .shadow(color: .black.opacity(0.12), radius: 3, y: 1)
+        .modifier(Paper())
+    }
+}
+
+struct Paper: ViewModifier {
+    @Environment(\.theme) private var theme
+
+    func body(content: Content) -> some View {
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(theme.page.color)
+            .clipShape(.rect(cornerRadius: 12, style: .continuous))
+            .shadow(color: .black.opacity(0.12), radius: 3, y: 1)
     }
 }
 

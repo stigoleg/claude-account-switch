@@ -256,7 +256,7 @@ public final class ProfileManager {
 
     /// Makes the potentially large backup off the main actor, then commits the
     /// short rename-based conversion.
-    public func runFirstRunMigrationAsync(profileName: String = "default") async throws {
+    public func runFirstRunMigrationAsync(profileName: String = "default", colorHex: String? = nil) async throws {
         let setup = try requiredSetup()
         let name = try Self.normalizeProfileName(profileName)
         let layout = self.layout
@@ -264,16 +264,16 @@ public final class ProfileManager {
         _ = try await Task.detached(priority: .userInitiated) {
             try layout.createPreV2Backup(profiles: profiles)
         }.value
-        try commit(setup, profileName: name)
+        try commit(setup, profileName: name, colorHex: colorHex)
     }
 
-    private func commit(_ setup: Setup, profileName: String) throws {
+    private func commit(_ setup: Setup, profileName: String, colorHex: String? = nil) throws {
         let active: Profile
         switch setup {
         case .convert(let profile), .turnOn(let profile):
             active = profile
         case .adopt:
-            active = Profile(name: store.unusedName(profileName), colorHex: store.unusedColor())
+            active = Profile(name: store.unusedName(profileName), colorHex: colorHex ?? store.unusedColor())
             try store.upsertThrowing(active)
         }
         do {
@@ -468,7 +468,7 @@ public final class ProfileManager {
     }
 
     @discardableResult
-    public func createProfile(name: String) throws -> Profile {
+    public func createProfile(name: String, colorHex: String? = nil) throws -> Profile {
         let trimmed = try Self.normalizeProfileName(name)
         if store.profiles.contains(where: {
             $0.name.caseInsensitiveCompare(trimmed) == .orderedSame
@@ -476,7 +476,7 @@ public final class ProfileManager {
         }) {
             throw ProfileError.nameTaken(trimmed)
         }
-        let profile = Profile(name: trimmed, colorHex: store.unusedColor())
+        let profile = Profile(name: trimmed, colorHex: colorHex ?? store.unusedColor())
         try layout.prepareNewProfile(profile)
         try store.upsertThrowing(profile)
         store.appendLog("create: \(profile.name) (\(profile.id))")

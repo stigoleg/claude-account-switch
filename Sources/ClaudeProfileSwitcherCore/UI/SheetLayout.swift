@@ -5,16 +5,18 @@ import SwiftUI
 struct SheetLayout<Content: View, Buttons: View>: View {
     let title: String
     let message: String?
+    let orb: Orb?
     let width: CGFloat
     @ViewBuilder let content: Content
     @ViewBuilder let buttons: Buttons
 
     init(
-        _ title: String, message: String? = nil, width: CGFloat = 480,
+        _ title: String, message: String? = nil, orb: Orb? = nil, width: CGFloat = 480,
         @ViewBuilder content: () -> Content, @ViewBuilder buttons: () -> Buttons
     ) {
         self.title = title
         self.message = message
+        self.orb = orb
         self.width = width
         self.content = content()
         self.buttons = buttons()
@@ -22,11 +24,13 @@ struct SheetLayout<Content: View, Buttons: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.headline)
-                if let message {
-                    Text(message).font(.subheadline).foregroundStyle(.secondary)
+            HStack(spacing: 14) {
+                orb
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.friendly(.title3, .bold)).accessibilityAddTraits(.isHeader)
+                    if let message { Text(message).foregroundStyle(.secondary) }
                 }
+                .fixedSize(horizontal: false, vertical: true)
             }
             .padding([.horizontal, .top], 20)
 
