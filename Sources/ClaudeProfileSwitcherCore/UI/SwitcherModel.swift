@@ -45,6 +45,8 @@ final class SwitcherModel {
     private(set) var arrowSelection: UUID?
     /// While a switch is under way, and just after it.
     var progress: Profile?
+    /// What the screen has room for.
+    var maxHeight = CGFloat.infinity
 
     init(vm: AppViewModel) { self.vm = vm }
 

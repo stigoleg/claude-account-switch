@@ -432,6 +432,29 @@ final class SignInStatusTests: XCTestCase {
         XCTAssertEqual(vm.missingLimits(for: first), .needsSetup)
     }
 
+    /// The buttons at the bottom must be on the screen, however many profiles there are.
+    func testThePanelIsNeverTallerThanTheScreen() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, _) = try await makeViewModel(in: tmp)
+        vm.refreshFromDisk()
+        let model = SwitcherModel(vm: vm)
+        func height(on screen: CGFloat = .infinity) -> CGFloat {
+            model.maxHeight = screen
+            return NSHostingView(rootView: SwitcherView(model: model) { _ in }).fittingSize.height
+        }
+        var full = height()
+        for count in 2...12 {
+            try vm.createProfile(named: "Profile \(count)", colorHex: "#654321")
+            let row: CGFloat = count < 8 ? 50 : count == 8 ? 27 : 0
+            XCTAssertEqual(height(), full + row, accuracy: 0.5, "\(count) profiles")
+            full = height()
+            XCTAssertEqual(height(on: full + 100), full, accuracy: 0.5, "no empty space")
+            if count > 4 { XCTAssertEqual(height(on: 480), min(full, 480), accuracy: 0.5, "\(count) profiles") }
+        }
+        XCTAssertGreaterThan(full, 600)
+    }
+
     func testAFailedSwitchKeepsThePageAndTheFrame() async throws {
         let (tmp, cleanup) = try TestSupport.makeTempDirectory()
         defer { cleanup() }
@@ -679,7 +702,10 @@ final class SignInStatusTests: XCTestCase {
             frame: CGRect(x: 0, y: 0, width: 1280, height: 800), visible: CGRect(x: 0, y: 70, width: 1280, height: 705)
         )
         func top(_ y: CGFloat, height: CGFloat) -> CGFloat {
-            SwitcherController.fit(CGPoint(x: 460, y: y), height: height, screens: [small]).y
+            let point = CGPoint(x: 460, y: y)
+            return SwitcherController.fit(
+                point, height: height, area: SwitcherController.area(for: point, screens: [small])
+            ).y
         }
         XCTAssertEqual(top(606, height: 470), 606, "stays where it is when there is room")
         XCTAssertEqual(top(606, height: 600), 678, "moves up when there isn't")

@@ -12,7 +12,7 @@ struct SwitcherView: View {
     private var vm: AppViewModel { model.vm }
 
     var body: some View {
-        Group {
+        FittedHeight(max: model.maxHeight) {
             if let profile = model.progress {
                 SwitchProgress(vm: vm, profile: profile)
             } else {
@@ -20,7 +20,6 @@ struct SwitcherView: View {
             }
         }
         .frame(width: Self.width)
-        .fixedSize(horizontal: false, vertical: true)
         .background { FrameBackground(palette: vm.framePalette, origin: activeOrb) }
         .onPreferenceChange(ActiveOrbPosition.self) { position in
             MainActor.assumeIsolated { if let position { activeOrb = position } }
@@ -73,10 +72,13 @@ struct SwitcherView: View {
         let list = VStack(spacing: 2) {
             ForEach(model.rows) { SwitcherRow(model: model, row: $0) }
         }
-        if model.rows.count > 7 {
+        let count = model.rows.count
+        // Fewer fit on every screen.
+        if count > 4 {
             ScrollViewReader { scroll in
                 // Half a row shows that there are more.
-                ScrollView { list }.frame(height: 7.5 * 50)
+                ScrollView { list }.scrollBounceBehavior(.basedOnSize)
+                    .frame(maxHeight: count > 7 ? 7.5 * 50 : CGFloat(count) * 50 - 2)
                     .onChange(of: model.arrowSelection) { _, id in
                         // An optional is a different id from the row's own.
                         if let id { scroll.scrollTo(id) }
@@ -115,6 +117,19 @@ struct SwitcherView: View {
             .help("Quit Claude Profile Switcher")
             .accessibilityLabel("Quit Claude Profile Switcher")
         }
+    }
+}
+
+/// As tall as the content. When that is too tall, the list gets what is left.
+private struct FittedHeight: Layout {
+    let max: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        subviews.first?.sizeThatFits(.init(width: proposal.width, height: max)) ?? .zero
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: .init(width: bounds.width, height: max))
     }
 }
 
