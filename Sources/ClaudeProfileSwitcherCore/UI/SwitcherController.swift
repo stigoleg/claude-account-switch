@@ -73,8 +73,7 @@ final class SwitcherController: NSObject {
         let isClick = [.leftMouseDown, .rightMouseDown].contains(NSApp.currentEvent?.type)
         guard
             let point = Self.place(
-                below: icon ?? .zero, pointer: isClick ? NSEvent.mouseLocation : nil,
-                screens: NSScreen.screens.map { ($0.frame, $0.visibleFrame) })
+                below: icon ?? .zero, pointer: isClick ? NSEvent.mouseLocation : nil, screens: screens)
         else { return openInTheMiddle() }
         statusItem.button?.highlight(true)
         open(at: point)
@@ -118,6 +117,7 @@ final class SwitcherController: NSObject {
 
     private func show(at point: CGPoint, takesFocus: Bool) {
         topLeft = point
+        model.maxHeight = Self.area(for: point, screens: screens)?.height ?? .infinity
         // With the same content as last time, no new size is reported.
         placePanel(height: panel.frame.height)
         panel.alphaValue = 0
@@ -149,19 +149,24 @@ final class SwitcherController: NSObject {
     }
 
     private func placePanel(height: CGFloat) {
-        panel.setFrameTopLeftPoint(
-            Self.fit(topLeft, height: height, screens: NSScreen.screens.map { ($0.frame, $0.visibleFrame) }))
+        panel.setFrameTopLeftPoint(Self.fit(topLeft, height: height, area: Self.area(for: topLeft, screens: screens)))
+    }
+
+    private var screens: [(frame: CGRect, visible: CGRect)] { NSScreen.screens.map { ($0.frame, $0.visibleFrame) } }
+
+    /// Where the panel can be, on the screen that it is on.
+    static func area(for topLeft: CGPoint, screens: [(frame: CGRect, visible: CGRect)]) -> CGRect? {
+        let point = CGPoint(x: topLeft.x + SwitcherView.width / 2, y: topLeft.y - 1)
+        guard let screen = screens.first(where: { $0.frame.contains(point) }) else { return nil }
+        // A menu bar that hides itself is not counted in the visible part.
+        let (top, bottom) = (min(screen.visible.maxY, screen.frame.maxY - 24) - 5, screen.visible.minY + 8)
+        return CGRect(x: screen.visible.minX, y: bottom, width: screen.visible.width, height: top - bottom)
     }
 
     /// Higher up when it would reach below the screen, as with many profiles.
-    static func fit(
-        _ topLeft: CGPoint, height: CGFloat, screens: [(frame: CGRect, visible: CGRect)]
-    ) -> CGPoint {
-        let middle = topLeft.x + SwitcherView.width / 2
-        guard let screen = screens.first(where: { $0.frame.contains(CGPoint(x: middle, y: topLeft.y - 1)) })
-        else { return topLeft }
-        let highest = max(topLeft.y, min(screen.visible.maxY, screen.frame.maxY - 24) - 5)
-        return CGPoint(x: topLeft.x, y: min(max(topLeft.y, screen.visible.minY + 8 + height), highest))
+    static func fit(_ topLeft: CGPoint, height: CGFloat, area: CGRect?) -> CGPoint {
+        guard let area else { return topLeft }
+        return CGPoint(x: topLeft.x, y: min(max(topLeft.y, area.minY + height), max(topLeft.y, area.maxY)))
     }
 
     // MARK: - Actions
