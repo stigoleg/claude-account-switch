@@ -10,7 +10,7 @@ A macOS menu bar app for using several Claude accounts on one Mac. Each account 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/window-dark.webp">
-  <img src="docs/images/window-light.webp" alt="The window on the page of the active profile “Personal”: signed in to Claude Desktop and Claude Code, 63% of the 5-hour limit used, and one pinned folder" width="860">
+  <img src="docs/images/window-light.webp" alt="The window on the page of the active profile “Personal”: signed in to Claude Desktop and Claude Code, 37% left of the 5-hour limit, 59% left of the weekly one, and the tokens used today and in the last 7 days" width="860">
 </picture>
 
 ## Why
@@ -53,13 +53,13 @@ Or download the notarized `.dmg` or `.zip` from the [latest release](https://git
 
 ## Features
 
-The window and the panel always have the color of the active profile, so you can see at a glance who you are. A filled circle is the active profile, an open circle is one you can switch to, and the ring around it shows how much of the 5-hour limit is used.
+The window and the panel have the color of the active profile, so you can see at a glance who you are. If you prefer the same colors all the time, choose a [theme](#themes). A filled circle is the active profile, an open circle is one you can switch to, and the ring around it shows how much of the 5-hour limit is used.
 
 **The panel.** Opens from the icon in the menu bar. Type to search, press Return to switch, or use the keys below. It shows the progress while Claude Desktop closes and opens again.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/panel-dark.webp">
-  <img src="docs/images/panel-light.webp" alt="The panel with a search field, three profiles with their usage, and buttons for opening Claude Desktop and Claude Code" width="406">
+  <img src="docs/images/panel-light.webp" alt="The panel with a search field, three profiles with what they have left, the usage of the active one, and buttons for opening Claude Desktop and Claude Code" width="406">
 </picture>
 
 | Key | What it does |
@@ -72,9 +72,11 @@ The window and the panel always have the color of the active profile, so you can
 
 **Keyboard shortcut.** Record one under Settings → General to open the panel in the middle of the screen from any app. It is off until you do.
 
+<a name="themes"></a>**Themes.** Settings → Appearance shows each theme as a small picture of the window. Profile Color follows the active profile. With the others, the window and the panel keep their colors when you switch. Your profiles keep their own colors either way.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.webp">
-  <img src="docs/images/settings-light.webp" alt="Settings, with login, keyboard shortcut, iCloud and updates" width="860">
+  <img src="docs/images/settings-light.webp" alt="The Appearance section in Settings, with eight themes as small pictures of the window" width="860">
 </picture>
 
 **A page for each profile.** Change the name and color, sign in or out of each app, see the usage, pin folders, copy settings, or delete the profile (to the Trash). Copying settings brings MCP servers, plugins, skills and settings from another profile, never sign-ins or history, and warns when passwords or keys may come along.
@@ -101,7 +103,10 @@ Pins that were made this way show up on the page after you have used `claude` th
 
 `list`, `current` and `pins` take `--json` for use in scripts.
 
-**Usage.** For Pro, Max and Ultra accounts, the panel and the profile's page show how much of the 5-hour and weekly limits is used. The numbers come from the status line in the shared Claude setup below, so they need that setup and update only while you use Claude Code in a terminal. The time next to them says how old they are.
+**Usage.** The profile's page shows limits and tokens. The panel shows them for the active profile.
+
+- **Limits:** how much is used and left of the 5-hour and weekly limits, and when they reset, for Pro, Max and Ultra accounts. The numbers come from the status line in the shared Claude setup below, so they need that setup and update only while you use Claude Code in a terminal. The time next to them says how old they are.
+- **Tokens:** how many you used today and in the last 7 days. The app counts them from the history of that profile's terminal sessions on this Mac. What Claude reuses from its cache is shown apart. Claude says how much is left only in percent, so the app can't show it in tokens.
 
 **iCloud sync.** Keeps the names, colors and deletions of your profiles the same on all your Macs. Sign-ins never sync, and a profile deleted on another Mac is not removed here without asking.
 
@@ -133,7 +138,7 @@ Pins that were made this way show up on the page after you have used `claude` th
 
 ## Privacy
 
-Profile data stays on disk with normal permissions, as with Claude's own defaults. iCloud sync carries metadata only. The app asks GitHub for the newest release when it opens and once a day; it sends nothing about you or your profiles, but GitHub sees your IP address, as with any web request. Turn this off in Settings → General → Updates. The app isn't sandboxed, because managing files outside its own container is its job. Releases are Developer ID signed, hardened and notarized, with SHA-256 checksums and an SPDX SBOM. An update is installed only if it has the same developer signature as the app you run and is notarized by Apple.
+Profile data stays on disk with normal permissions, as with Claude's own defaults. iCloud sync carries metadata only. To count tokens, the app reads Claude Code's session files on your Mac, and keeps only the numbers, in memory. The app asks GitHub for the newest release when it opens and once a day; it sends nothing about you or your profiles, but GitHub sees your IP address, as with any web request. Turn this off in Settings → General → Updates. The app isn't sandboxed, because managing files outside its own container is its job. Releases are Developer ID signed, hardened and notarized, with SHA-256 checksums and an SPDX SBOM. An update is installed only if it has the same developer signature as the app you run and is notarized by Apple.
 
 ## Development
 
