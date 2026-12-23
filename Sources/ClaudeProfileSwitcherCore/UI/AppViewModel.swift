@@ -154,7 +154,9 @@ public final class AppViewModel {
         switch sharedConfigStatus(for: profile) {
         case .notInstalled: return .needsSetup
         case .outdated, .broken: return .needsUpdate
-        case .installed: return sharedConfig.jqURL() == nil ? .needsJQ : .waiting
+        case .installed:
+            if !sharedConfig.usesSharedStatusLine(profileID: profile.id) { return .otherStatusLine }
+            return sharedConfig.jqURL() == nil ? .needsJQ : .waiting
         }
     }
 

@@ -445,6 +445,13 @@ public struct SharedConfigService: Sendable {
         return .installed(yolo: isYolo(settings))
     }
 
+    /// Anyone can choose another one later. Then the usage limits aren't saved.
+    func usesSharedStatusLine(profileID: UUID) -> Bool {
+        let settings = try? readSettings(cliDirectory(profileID).appendingPathComponent(Self.settingsFile))
+        let command = (settings?["statusLine"] as? [String: Any])?["command"] as? String
+        return command?.contains(deployed("statusline.sh").path) == true
+    }
+
     // MARK: - Plugins
 
     /// Best effort: install the Anthropic document skills plugin into one
