@@ -3,11 +3,11 @@ import SwiftUI
 /// The frame's color. A new one flows out from the active profile's circle, so
 /// you see where it comes from.
 struct FrameBackground: View {
-    let hex: String
+    let palette: ThemePalette
     /// The active profile's circle, in the window.
     let origin: CGPoint
     /// What the new color still covers.
-    @State private var previous: String?
+    @State private var previous: ThemePalette?
     /// From 0 to 1 while it does.
     @State private var progress = 1.0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -18,12 +18,12 @@ struct FrameBackground: View {
             let origin = CGPoint(x: origin.x - own.x, y: origin.y - own.y)
             ZStack {
                 if let previous { FrameFill().themed(previous) }
-                FrameFill().themed(hex)
+                FrameFill().themed(palette)
                     .opacity(reduceMotion ? progress : 1)
                     .clipShape(Flow(origin: origin, progress: reduceMotion ? 1 : progress))
             }
         }
-        .onChange(of: hex) { old, _ in
+        .onChange(of: palette) { old, _ in
             previous = old
             progress = 0
             // In its own turn, or SwiftUI never sees the 0.

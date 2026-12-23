@@ -10,6 +10,7 @@ final class SwitcherModel {
         case close
         case switchTo(UUID)
         case openClaudeCode(UUID)
+        case sharedSetup(UUID)
         case openDesktop, newProfile, settings, repair, setup, update, quit
     }
 

@@ -111,6 +111,7 @@ final class SwitcherController: NSObject {
         vm.surfaces.refreshSoon()
         vm.refreshFromDisk()
         vm.refreshPinnedFolders()
+        Task { await vm.refreshUsage() }
         model.open()
         show(at: point, takesFocus: true)
     }
@@ -142,8 +143,20 @@ final class SwitcherController: NSObject {
     private func resize(to size: CGSize) {
         guard size.width > 0, size.height > 0 else { return }
         panel.setContentSize(size)
-        panel.setFrameTopLeftPoint(topLeft)
+        panel.setFrameTopLeftPoint(
+            Self.fit(topLeft, height: size.height, screens: NSScreen.screens.map { ($0.frame, $0.visibleFrame) }))
         panel.invalidateShadow()
+    }
+
+    /// Higher up when it would reach below the screen, as with many profiles.
+    static func fit(
+        _ topLeft: CGPoint, height: CGFloat, screens: [(frame: CGRect, visible: CGRect)]
+    ) -> CGPoint {
+        let middle = topLeft.x + SwitcherView.width / 2
+        guard let screen = screens.first(where: { $0.frame.contains(CGPoint(x: middle, y: topLeft.y - 1)) })
+        else { return topLeft }
+        let highest = max(topLeft.y, screen.visible.maxY - 5)
+        return CGPoint(x: topLeft.x, y: min(max(topLeft.y, screen.visible.minY + 8 + height), highest))
     }
 
     // MARK: - Actions
@@ -155,6 +168,9 @@ final class SwitcherController: NSObject {
         case .close, .switchTo: break
         case .openClaudeCode(let id):
             if let profile = vm.store.profiles.first(where: { $0.id == id }) { vm.chooseFolderForClaudeCode(profile) }
+        case .sharedSetup(let id):
+            guard let profile = vm.store.profiles.first(where: { $0.id == id }) else { return }
+            vm.showWindow(.profile(id), sheet: .sharedSetup(profile))
         case .openDesktop: vm.openClaudeDesktop()
         case .newProfile: vm.showWindow(sheet: .newProfile)
         case .settings: vm.showWindow(.settings(.general))

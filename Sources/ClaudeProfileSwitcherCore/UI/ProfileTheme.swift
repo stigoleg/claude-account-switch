@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// All colors of the app, worked out from one profile's color. The lightness is
-/// adjusted until text is readable, whichever color the user picked.
+/// All colors of the app, worked out from a profile's color or a theme. The
+/// lightness is adjusted until text is readable, whichever color the user picked.
 ///
 /// Only the frame is tinted, with a light gradient. The page is plain white or
 /// dark and close to the frame, so that the two belong together.
@@ -32,19 +32,26 @@ struct ProfileTheme: Equatable {
     static let off = "#8E8E93"
 
     init(hex: String, dark: Bool = false, increasedContrast: Bool = false) {
-        let base = ThemeColor(hex: hex) ?? ThemeColor(hex: Self.brand)!
-        // Gray, black and white have no hue to speak of.
-        let strength = min(base.chroma / 0.12, 1)
-        func color(_ lightness: Double, _ chroma: Double, turn: Double = 0) -> ThemeColor {
-            ThemeColor(lightness: lightness, chroma: chroma * strength, hue: base.hue + turn)
+        self.init(ThemePalette(hex), dark: dark, increasedContrast: increasedContrast)
+    }
+
+    init(_ palette: ThemePalette, dark: Bool = false, increasedContrast: Bool = false) {
+        let base = ThemeColor(hex: palette.accent) ?? ThemeColor(hex: Self.brand)!
+        func color(_ lightness: Double, _ chroma: Double, of source: ThemeColor? = nil) -> ThemeColor {
+            let source = source ?? base
+            // Gray, black and white have no hue to speak of.
+            return ThemeColor(lightness: lightness, chroma: chroma * min(source.chroma / 0.12, 1), hue: source.hue)
         }
         func gray(_ lightness: Double) -> ThemeColor { ThemeColor(lightness: lightness, chroma: 0, hue: 0) }
         let text = increasedContrast ? 7.0 : 4.5
         // Orange stays orange instead of brown. There is always text next to it.
         let shape = increasedContrast ? 4.5 : 2.2
 
-        frameTop = dark ? color(0.29, 0.034, turn: 12) : color(0.95, 0.032, turn: 12)
-        frameBottom = dark ? color(0.255, 0.032, turn: -14) : color(0.915, 0.05, turn: -14)
+        // A single color is turned a little at each end.
+        let top = palette.frameTop.flatMap(ThemeColor.init(hex:)) ?? base.turned(12)
+        let bottom = palette.frameBottom.flatMap(ThemeColor.init(hex:)) ?? base.turned(-14)
+        frameTop = dark ? color(0.29, 0.034, of: top) : color(0.95, 0.032, of: top)
+        frameBottom = dark ? color(0.255, 0.032, of: bottom) : color(0.915, 0.05, of: bottom)
         page = dark ? gray(0.235) : gray(0.995)
         card = dark ? gray(0.25) : gray(0.985)
         // Lies on top of the page, which is dimmed behind it.
@@ -128,6 +135,10 @@ struct ThemeColor: Equatable {
         return (Self.encoded(value.0), Self.encoded(value.1), Self.encoded(value.2))
     }
 
+    func turned(_ degrees: Double) -> ThemeColor {
+        ThemeColor(lightness: lightness, chroma: chroma, hue: hue + degrees)
+    }
+
     /// As in WCAG: from 1 to 21.
     func contrast(with other: ThemeColor) -> Double {
         let (a, b) = (luminance, other.luminance)
@@ -187,18 +198,17 @@ extension EnvironmentValues {
 }
 
 extension View {
-    /// Everything inside uses this color, in light and dark.
-    func themed(_ hex: String) -> some View { modifier(Themed(hex: hex)) }
+    /// Everything inside uses these colors, in light and dark.
+    func themed(_ palette: ThemePalette) -> some View { modifier(Themed(palette: palette)) }
 }
 
 private struct Themed: ViewModifier {
-    let hex: String
+    let palette: ThemePalette
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
 
     func body(content: Content) -> some View {
-        let theme = ProfileTheme(
-            hex: hex, dark: colorScheme == .dark, increasedContrast: contrast == .increased)
+        let theme = ProfileTheme(palette, dark: colorScheme == .dark, increasedContrast: contrast == .increased)
         content.environment(\.theme, theme).tint(theme.mark.color)
     }
 }

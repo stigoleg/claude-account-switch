@@ -13,11 +13,14 @@ final class ProfileThemeTests: XCTestCase {
             "#000080", "#003366", "#200040",
         ]
 
+    private var palettes: [ThemePalette] { colors.map { ThemePalette($0) } + AppTheme.allCases.compactMap(\.palette) }
+
     func testEverythingIsReadableInEveryColor() {
-        for hex in colors {
+        for palette in palettes {
+            let hex = palette.accent
             for dark in [false, true] {
                 for increased in [false, true] {
-                    let theme = ProfileTheme(hex: hex, dark: dark, increasedContrast: increased)
+                    let theme = ProfileTheme(palette, dark: dark, increasedContrast: increased)
                     let text = increased ? 7.0 : 4.5
                     let shape = increased ? 4.5 : 2.2
                     let frame = [theme.frameTop, theme.frameBottom, theme.selection]
@@ -74,8 +77,9 @@ final class ProfileThemeTests: XCTestCase {
     /// frame around it.
     func testThePageIsNeutralAndCloseToTheFrame() {
         for dark in [false, true] {
-            for hex in colors {
-                let theme = ProfileTheme(hex: hex, dark: dark)
+            for palette in palettes {
+                let hex = palette.accent
+                let theme = ProfileTheme(palette, dark: dark)
                 XCTAssertEqual(theme.page.chroma, 0)
                 XCTAssertEqual(theme.card.chroma, 0)
                 XCTAssertEqual(theme.sheet.chroma, 0)
@@ -89,7 +93,7 @@ final class ProfileThemeTests: XCTestCase {
     /// The sidebar shows every profile's circle on the active one's frame.
     func testCirclesStandOutOnEveryFrame() {
         for dark in [false, true] {
-            let themes = colors.map { ProfileTheme(hex: $0, dark: dark) }
+            let themes = palettes.map { ProfileTheme($0, dark: dark) }
             for one in themes {
                 for frame in themes.flatMap({ [$0.frameTop, $0.frameBottom] }) {
                     XCTAssertGreaterThan(one.frameMark.contrast(with: frame), 1.9)
@@ -106,6 +110,46 @@ final class ProfileThemeTests: XCTestCase {
                     let distance = abs(one.red - other.red) + abs(one.green - other.green) + abs(one.blue - other.blue)
                     // Pink and red are the closest.
                     XCTAssertGreaterThan(distance, 0.01)
+                }
+            }
+        }
+    }
+
+    func testTheThemeIsRemembered() throws {
+        let name = "theme-test-\(UUID().uuidString)"
+        let settings = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { settings.removePersistentDomain(forName: name) }
+        XCTAssertEqual(AppTheme(savedIn: settings), .profile, "the default")
+        for theme in AppTheme.allCases {
+            theme.save(in: settings)
+            XCTAssertEqual(AppTheme(savedIn: settings), theme)
+        }
+        for key in settings.dictionaryRepresentation().keys where key.hasPrefix("com.stigole.") {
+            settings.set("from-a-newer-version", forKey: key)
+        }
+        XCTAssertEqual(AppTheme(savedIn: settings), .profile)
+    }
+
+    /// Side by side in Settings, each must be a real choice.
+    func testThemesLookDifferent() {
+        let palettes = AppTheme.allCases.compactMap(\.palette)
+        XCTAssertEqual(palettes.count, AppTheme.allCases.count - 1, "only one follows the profile")
+        for palette in palettes {
+            for hex in [palette.accent, palette.frameTop, palette.frameBottom] {
+                XCTAssertNotNil(hex.flatMap(ThemeColor.init(hex:)), "\(palette)")
+            }
+        }
+        for dark in [false, true] {
+            let themes = palettes.map { ProfileTheme($0, dark: dark) }
+            for (index, one) in themes.enumerated() {
+                for other in themes.dropFirst(index + 1) {
+                    let distance = zip(
+                        [one.frameTop, one.frameBottom, one.button], [other.frameTop, other.frameBottom, other.button]
+                    ).reduce(0.0) { sum, pair in
+                        let (a, b) = (pair.0.rgb, pair.1.rgb)
+                        return sum + abs(a.red - b.red) + abs(a.green - b.green) + abs(a.blue - b.blue)
+                    }
+                    XCTAssertGreaterThan(distance, 0.2)
                 }
             }
         }

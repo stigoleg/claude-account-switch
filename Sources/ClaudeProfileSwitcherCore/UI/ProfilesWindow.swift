@@ -20,8 +20,8 @@ public enum WindowSheet: Identifiable, Equatable {
     }
 }
 
-/// The app's window. Its frame has the active profile's color; the page on it
-/// shows one profile or the settings.
+/// The app's window. Its frame has the active profile's color, or the theme's;
+/// the page on it shows one profile or the settings.
 public struct ProfilesWindow: View {
     @Bindable var vm: AppViewModel
     @State private var activeOrb = CGPoint(x: 28, y: 70)
@@ -46,27 +46,30 @@ public struct ProfilesWindow: View {
             }
         }
         .ignoresSafeArea()
-        .frame(minWidth: 760, minHeight: 520)
-        .background { FrameBackground(hex: vm.frameHex, origin: activeOrb).ignoresSafeArea() }
+        .frame(minWidth: 800, minHeight: 520)
+        .background { FrameBackground(palette: vm.framePalette, origin: activeOrb).ignoresSafeArea() }
         .onPreferenceChange(ActiveOrbPosition.self) { position in
             MainActor.assumeIsolated { if let position { activeOrb = position } }
         }
-        .themed(vm.frameHex)
+        .themed(vm.framePalette)
         .sheet(item: sheet) { sheet in
             Group {
                 switch sheet {
                 case .setup: EmptyView()
                 case .newProfile: NewProfileSheet(vm: vm)
-                case .signIn(let profile): SignInSheet(vm: vm, profile: profile).themed(profile.colorHex)
+                case .signIn(let profile):
+                    SignInSheet(vm: vm, profile: profile).themed(vm.palette(for: profile.colorHex))
                 case .copyConfig(let profile):
-                    CopyConfigSheet(vm: vm, target: profile) { vm.sheet = nil }.themed(profile.colorHex)
+                    CopyConfigSheet(vm: vm, target: profile) { vm.sheet = nil }
+                        .themed(vm.palette(for: profile.colorHex))
                 case .sharedSetup(let profile):
-                    SharedConfigSheet(vm: vm, profile: profile) { vm.sheet = nil }.themed(profile.colorHex)
+                    SharedConfigSheet(vm: vm, profile: profile) { vm.sheet = nil }
+                        .themed(vm.palette(for: profile.colorHex))
                 case .update: UpdateSheet(vm: vm)
                 }
             }
             // A sheet doesn't get the window's colors by itself.
-            .themed(vm.frameHex)
+            .themed(vm.framePalette)
             .messageAlerts(vm)
         }
         .messageAlerts(vm, isCovered: sheet.wrappedValue != nil)
@@ -90,7 +93,7 @@ private struct Page: View {
             case .profile(let id):
                 if let profile = vm.store.profiles.first(where: { $0.id == id }) {
                     // Its own state for each profile, such as an unfinished name.
-                    ProfilePage(vm: vm, profile: profile).id(id).themed(profile.colorHex)
+                    ProfilePage(vm: vm, profile: profile).id(id).themed(vm.palette(for: profile.colorHex))
                 }
             case .settings(let section): SettingsPage(vm: vm, section: section)
             case nil: NoProfiles(vm: vm)

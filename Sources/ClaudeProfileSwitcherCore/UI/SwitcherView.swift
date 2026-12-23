@@ -21,7 +21,7 @@ struct SwitcherView: View {
         }
         .frame(width: Self.width)
         .fixedSize(horizontal: false, vertical: true)
-        .background { FrameBackground(hex: vm.frameHex, origin: activeOrb) }
+        .background { FrameBackground(palette: vm.framePalette, origin: activeOrb) }
         .onPreferenceChange(ActiveOrbPosition.self) { position in
             MainActor.assumeIsolated { if let position { activeOrb = position } }
         }
@@ -29,7 +29,7 @@ struct SwitcherView: View {
         .overlay {
             RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.primary.opacity(0.12), lineWidth: 0.5)
         }
-        .themed(vm.frameHex)
+        .themed(vm.framePalette)
         .onGeometryChange(for: CGSize.self) {
             $0.size
         } action: {
@@ -43,6 +43,9 @@ struct SwitcherView: View {
                 SearchField(query: $model.query).focused($searchFocused).onAppear { searchFocused = true }
                 profiles
                 if model.rows.isEmpty { FrameNote("No profile has that name.") }
+                if vm.layoutHealth == .healthy, let active = vm.store.activeProfile {
+                    PanelUsage(vm: vm, profile: active) { model.perform(.sharedSetup(active.id)) }.padding(.top, 6)
+                }
             } else {
                 setup
             }
