@@ -53,8 +53,8 @@ if [[ -f AppBundle/AppIcon.icns ]]; then
     cp AppBundle/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 fi
 
-# The optional shared Claude setup (Manage Profiles → … → Install Shared Claude
-# Setup). Plain copy, not an SPM resource; must happen before signing.
+# The optional shared Claude setup (Settings → Profiles → ⓘ → Shared Claude
+# setup). Plain copy, not an SPM resource; must happen before signing.
 mkdir -p "$APP/Contents/Resources/SharedConfig"
 cp -R SharedConfig/claude-shared "$APP/Contents/Resources/SharedConfig/"
 cp SharedConfig/settings-fragment.json "$APP/Contents/Resources/SharedConfig/"

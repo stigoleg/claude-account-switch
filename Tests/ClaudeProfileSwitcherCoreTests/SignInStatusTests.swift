@@ -1,0 +1,388 @@
+import AppKit
+import SwiftUI
+import XCTest
+
+@testable import ClaudeProfileSwitcherCore
+
+/// Counts checks and answers when the test says so.
+private actor GatedRunner: ClaudeCodeRunning {
+    private(set) var checks = 0
+    private var waiting: [CheckedContinuation<Bool, Never>] = []
+
+    nonisolated func executableURL() -> URL? { URL(fileURLWithPath: "/usr/bin/true") }
+    nonisolated func logout(configDirectory: URL?) async throws {}
+
+    func authStatus(configDirectory: URL) async throws -> ClaudeCodeAuthStatus {
+        checks += 1
+        return ClaudeCodeAuthStatus(loggedIn: await withCheckedContinuation { waiting.append($0) })
+    }
+
+    func answer(_ signedIn: Bool) {
+        waiting.removeFirst().resume(returning: signedIn)
+    }
+
+    func waitForChecks(_ count: Int) async {
+        while checks < count { try? await Task.sleep(for: .milliseconds(5)) }
+    }
+}
+
+@MainActor
+final class SignInStatusTests: XCTestCase {
+    private func eventually(
+        _ what: String, timeout: TimeInterval = 15, line: UInt = #line, _ condition: () -> Bool
+    ) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            guard Date() < deadline else { return XCTFail("timed out waiting for: \(what)", line: line) }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    func testSimultaneousChecksShareOneProcess() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let runner = GatedRunner()
+        let inspector = CredentialsInspector(
+            store: ProfileStore(supportRoot: tmp), canonicalDesktopPath: tmp, claudeCodeRunner: runner)
+        let first = Task { await inspector.inspectCLIWithKeychain(directory: tmp) }
+        await runner.waitForChecks(1)
+        let second = Task { await inspector.inspectCLIWithKeychain(directory: tmp) }
+        try await Task.sleep(for: .milliseconds(50))
+        await runner.answer(true)
+
+        let states = [await first.value.state, await second.value.state]
+        XCTAssertEqual(states, [.signedIn, .signedIn])
+        let checks = await runner.checks
+        XCTAssertEqual(checks, 1)
+    }
+
+    func testAnswerFromBeforeASignOutIsNotReused() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let store = ProfileStore(supportRoot: tmp)
+        let profile = Profile(name: "Work")
+        let runner = GatedRunner()
+        let inspector = CredentialsInspector(store: store, canonicalDesktopPath: tmp, claudeCodeRunner: runner)
+        let directory = store.cliDirectory(profile)
+
+        let before = Task { await inspector.inspectCLIWithKeychain(directory: directory) }
+        await runner.waitForChecks(1)
+        await inspector.invalidateCLIStatus(for: profile)
+        await runner.answer(true)
+        _ = await before.value
+
+        let after = Task { await inspector.inspectCLIWithKeychain(directory: directory) }
+        await runner.waitForChecks(2)
+        await runner.answer(false)
+        let state = await after.value.state
+        XCTAssertEqual(state, .signedOut)
+    }
+
+    // MARK: - View model
+
+    private func makeViewModel(in tmp: URL) async throws -> (vm: AppViewModel, profile: Profile) {
+        let fm = FileManager.default
+        for path in ["home/.claude", "home/Library/Application Support/Claude"] {
+            try fm.createDirectory(at: tmp.appendingPathComponent(path), withIntermediateDirectories: true)
+        }
+        let vm = AppViewModel(environment: ["CPS_TEST_ROOT": tmp.path])
+        // Errors go to `lastError` instead of a modal alert.
+        vm.profilesWindowVisible = true
+        vm.sheet = nil
+        try vm.manager.runFirstRunMigration()
+        return (vm, try XCTUnwrap(vm.store.activeProfile))
+    }
+
+    func testBadgeNeverFlashesSignedOutWhileChecking() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, profile) = try await makeViewModel(in: tmp)
+        XCTAssertEqual(vm.status(for: profile).cli.state, .checking, "unknown is not the same as signed out")
+
+        vm.refreshLoginStatuses()
+        await eventually("first answer") { vm.status(for: profile).cli.state == .signedOut }
+
+        let credentials = vm.store.cliDirectory(profile).appendingPathComponent(".credentials.json")
+        try Data("{}".utf8).write(to: credentials)
+        vm.refreshLoginStatuses()
+        XCTAssertEqual(vm.status(for: profile).cli.state, .signedIn)
+
+        // The file is gone but Claude Code hasn't answered yet: keep the last state.
+        try FileManager.default.removeItem(at: credentials)
+        vm.refreshLoginStatuses()
+        XCTAssertEqual(vm.status(for: profile).cli.state, .signedIn)
+        await eventually("second answer") { vm.status(for: profile).cli.state == .signedOut }
+    }
+
+    func testTerminalSignInUpdatesTheBadgeWithoutBlockingTheApp() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, profile) = try await makeViewModel(in: tmp)
+
+        vm.signIn(profile, method: .cli)
+        await eventually("terminal opened") { vm.isWaitingForTerminalSignIn(profile) && !vm.isSwitching }
+        await eventually("badge") { vm.status(for: profile).cli.isSignedIn }
+        await eventually("done waiting") { !vm.isWaitingForTerminalSignIn(profile) }
+        XCTAssertNil(vm.lastError)
+        XCTAssertNil(vm.signInFailure)
+    }
+
+    func testWaitingForTheTerminalCanBeStopped() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, profile) = try await makeViewModel(in: tmp)
+        vm.signIn(profile, method: .cli)
+        await eventually("terminal opened") { vm.isWaitingForTerminalSignIn(profile) }
+        vm.stopWaitingForTerminalSignIn(profile)
+        XCTAssertFalse(vm.isWaitingForTerminalSignIn(profile))
+        await eventually("sign-in task ended") { !vm.isSwitching }
+    }
+
+    // MARK: - Window flows
+
+    func testCreatingAProfileLeadsToSignInAndErrorsStayInTheForm() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, first) = try await makeViewModel(in: tmp)
+
+        vm.sheet = .newProfile
+        XCTAssertThrowsError(try vm.createProfile(named: first.name))
+        XCTAssertEqual(vm.sheet, .newProfile, "the form stays open")
+        XCTAssertNil(vm.lastError)
+
+        try vm.createProfile(named: "Work")
+        let work = try XCTUnwrap(vm.store.profiles.first { $0.name == "Work" })
+        XCTAssertEqual(vm.sheet?.id, WindowSheet.signIn(work).id)
+    }
+
+    func testSetupUsesTheChosenNameAndEndsWithSignIn() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        for path in ["home/.claude", "home/Library/Application Support/Claude"] {
+            try FileManager.default.createDirectory(
+                at: tmp.appendingPathComponent(path), withIntermediateDirectories: true)
+        }
+        let vm = AppViewModel(environment: ["CPS_TEST_ROOT": tmp.path])
+        // There is no terminal helper to install in the test bundle.
+        vm.runAlert = { _ in .alertFirstButtonReturn }
+        XCTAssertEqual(vm.sheet, .setup, "setup opens by itself on first launch")
+        XCTAssertEqual(vm.plannedSetup, .adopt)
+
+        vm.performSetup(profileName: "  ")
+        await eventually("problem shown in the sheet") { vm.setupError != nil && !vm.isSwitching }
+        XCTAssertEqual(vm.sheet, .setup)
+
+        vm.performSetup(profileName: "Private")
+        await eventually("sign-in sheet") { vm.sheet != .setup }
+        let active = try XCTUnwrap(vm.store.activeProfile)
+        XCTAssertEqual(active.name, "Private")
+        XCTAssertEqual(vm.sheet?.id, WindowSheet.signIn(active).id)
+        XCTAssertNil(vm.setupError)
+    }
+
+    func testSignOutAndSwitchAskFirst() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, profile) = try await makeViewModel(in: tmp)
+        let credentials = vm.store.cliDirectory(profile).appendingPathComponent(".credentials.json")
+        try Data("{}".utf8).write(to: credentials)
+        var asked: [String] = []
+        var answer = NSApplication.ModalResponse.alertSecondButtonReturn
+        vm.runAlert = {
+            asked.append($0.messageText)
+            return answer
+        }
+
+        vm.requestSignOut(profile, surface: .cli)
+        XCTAssertEqual(asked, ["Sign “\(profile.name)” out of Claude Code?"])
+        XCTAssertFalse(vm.isSwitching, "Cancel does nothing")
+
+        answer = .alertFirstButtonReturn
+        vm.requestSignOut(profile, surface: .cli)
+        await eventually("signed out") { !vm.isSwitching }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: credentials.path))
+
+        // Switching only asks when Claude Desktop is open.
+        asked = []
+        try vm.createProfile(named: "Work")
+        let work = try XCTUnwrap(vm.store.profiles.first { $0.name == "Work" })
+        try await vm.manager.claudeApp.launchClaude()
+        answer = .alertSecondButtonReturn
+        vm.requestSwitch(to: work)
+        XCTAssertEqual(asked, ["Switch to “Work”?"])
+        XCTAssertEqual(vm.store.activeProfileID, profile.id)
+    }
+
+    func testMenuSaysWhatIsMissing() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, profile) = try await makeViewModel(in: tmp)
+        XCTAssertNotEqual(vm.signInNote(for: profile), "Not signed in to Claude Code", "not known yet")
+
+        vm.refreshLoginStatuses()
+        await eventually("signed out") { vm.signInNote(for: profile) == "Not signed in" }
+
+        try Data(#"{"oauth:tokenCache":"x"}"#.utf8).write(
+            to: tmp.appendingPathComponent("home/Library/Application Support/Claude/config.json"))
+        vm.refreshLoginStatuses()
+        await eventually("Desktop only") { vm.signInNote(for: profile) == "Not signed in to Claude Code" }
+
+        try Data("{}".utf8).write(to: vm.store.cliDirectory(profile).appendingPathComponent(".credentials.json"))
+        vm.refreshLoginStatuses()
+        await eventually("both") { vm.signInNote(for: profile) == nil }
+        XCTAssertEqual(vm.signInText(for: profile), "Signed in")
+
+        // Not known is not the same as signed in.
+        try Data("{broken".utf8).write(
+            to: tmp.appendingPathComponent("home/Library/Application Support/Claude/config.json"))
+        vm.refreshLoginStatuses()
+        await eventually("unknown") { vm.signInText(for: profile) == "Can’t check the sign-in right now" }
+    }
+
+    func testRepairingTheClaudeFolderUpdatesTheWindow() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, _) = try await makeViewModel(in: tmp)
+        let desktop = tmp.appendingPathComponent("home/Library/Application Support/Claude")
+        try FileManager.default.removeItem(at: desktop)
+        try FileManager.default.createDirectory(at: desktop, withIntermediateDirectories: true)
+        vm.refreshForWindow()
+        XCTAssertNotEqual(vm.layoutHealth, .healthy)
+
+        vm.runDiagnostics()
+        await eventually("finding") { vm.diagnosticFindings.contains { $0.repair == .useCurrentDesktop } }
+        vm.runAlert = { _ in .alertFirstButtonReturn }
+        vm.applyRepair(.useCurrentDesktop)
+        await eventually("window knows") { vm.layoutHealth == .healthy }
+    }
+
+    func testMenuBarMenu() async throws {
+        guard #available(macOS 14.4, *) else { throw XCTSkip("NSHostingMenu needs macOS 14.4") }
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, profile) = try await makeViewModel(in: tmp)
+        try vm.createProfile(named: "Work")
+        vm.sheet = nil
+        await eventually("sign-in known") { vm.store.profiles.allSatisfy { vm.signInNote(for: $0) == "Not signed in" } }
+        func items() -> [NSMenuItem] {
+            let menu = NSHostingMenu(rootView: MenuBarView(vm: vm))
+            menu.update()
+            return menu.items.filter { !$0.isSeparatorItem }
+        }
+
+        let healthy = items()
+        // Older systems put the sign-in note in the title instead of below it.
+        XCTAssertEqual(healthy.filter { $0.state == .on }.map { $0.title.hasPrefix(profile.name) }, [true])
+        XCTAssertTrue(healthy.contains { $0.title.hasPrefix("Work") && $0.state == .off && $0.isEnabled })
+        XCTAssertTrue(healthy.contains { $0.title == "Settings…" && $0.keyEquivalent == "," })
+
+        XCTAssertFalse(healthy.contains { $0.title.hasPrefix("Update") })
+        vm.updates.available = AppUpdate(
+            version: try XCTUnwrap(AppVersion("2.1.0")), page: tmp, archive: tmp)
+        XCTAssertTrue(items().contains { $0.title == "Update to Version 2.1.0…" && $0.isEnabled })
+
+        try await vm.manager.disableAndRestore(targetProfile: profile)
+        vm.refreshForWindow()
+        let off = items()
+        XCTAssertTrue(off.contains { $0.title == "Turn On Again…" })
+        XCTAssertFalse(off.contains { $0.title.hasPrefix("Work") }, "nothing to switch to while turned off")
+    }
+
+    func testEscClosesTheDetailsWithoutRenaming() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, profile) = try await makeViewModel(in: tmp)
+        vm.sheet = .details(profile)
+        let window = NSWindow(
+            contentViewController: NSHostingController(rootView: ProfileDetailSheet(vm: vm, profile: profile)))
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.layoutIfNeeded()
+        func field(in view: NSView?) -> NSTextField? {
+            guard let view else { return nil }
+            if let field = view as? NSTextField, field.isEditable { return field }
+            return view.subviews.lazy.compactMap { field(in: $0) }.first
+        }
+        let name = try XCTUnwrap(field(in: window.contentView))
+        XCTAssertTrue(window.makeFirstResponder(name))
+        let editor = try XCTUnwrap(name.currentEditor() as? NSTextView)
+        editor.insertText("Unfinished", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+        let esc = try XCTUnwrap(
+            NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53
+            ))
+        XCTAssertTrue(window.performKeyEquivalent(with: esc))
+        await eventually("closed") { vm.sheet == nil }
+        XCTAssertEqual(vm.store.profiles.first?.name, profile.name)
+    }
+
+    func testDesktopStaysClosedWhenAFailedSetupNeedsRepair() async throws {
+        for needsRepair in [true, false] {
+            let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+            defer { cleanup() }
+            let fm = FileManager.default
+            let home = tmp.appendingPathComponent("home")
+            try fm.createDirectory(
+                at: home.appendingPathComponent("Library/Application Support/Claude"), withIntermediateDirectories: true
+            )
+            // Setup refuses a linked folder.
+            try fm.createDirectory(at: home.appendingPathComponent("dotfiles"), withIntermediateDirectories: true)
+            try fm.createSymbolicLink(
+                at: home.appendingPathComponent(".claude"), withDestinationURL: home.appendingPathComponent("dotfiles"))
+            let vm = AppViewModel(environment: ["CPS_TEST_ROOT": tmp.path])
+            vm.runAlert = { _ in .alertFirstButtonReturn }
+            try await vm.manager.claudeApp.launchClaude()
+            if needsRepair {
+                try Data("{}".utf8).write(
+                    to: vm.store.supportDirectory.appendingPathComponent("operation-journal.json"))
+            }
+
+            vm.performSetup(profileName: "Personal")
+            await eventually("failed") { vm.setupError != nil && !vm.isSwitching }
+
+            XCTAssertEqual(vm.manager.claudeApp.isClaudeRunning, !needsRepair)
+        }
+    }
+
+    func testAlertTitleIsTheFirstSentence() {
+        let long = AlertText("Couldn’t open claude.ai. Check your connection. Then try again.")
+        XCTAssertEqual(long.title, "Couldn’t open claude.ai.")
+        XCTAssertEqual(long.detail, "Check your connection. Then try again.")
+        XCTAssertEqual(AlertText("Copied").title, "Copied")
+        XCTAssertEqual(AlertText("Copied").detail, "")
+        XCTAssertEqual(AlertText("").title, "")
+    }
+
+    func testTerminalState() {
+        func state(_ installed: [Bool], helperWorks: Bool) -> TerminalState {
+            TerminalState(
+                shells: zip(CLIIntegrationStatus.Shell.allCases, installed).map {
+                    CLIIntegrationStatus(shell: $0, installed: $1)
+                }, helperWorks: helperWorks)
+        }
+        XCTAssertEqual(state([false, false, false], helperWorks: true), .off)
+        XCTAssertEqual(state([true, true, true], helperWorks: true), .on)
+        XCTAssertEqual(state([true, true, true], helperWorks: false), .needsRepair)
+        XCTAssertEqual(state([true, false, false], helperWorks: true), .needsRepair)
+    }
+
+    func testPinningAFolder() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, profile) = try await makeViewModel(in: tmp)
+        let folder = tmp.appendingPathComponent("repo")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        XCTAssertNil(try FolderPin.read(in: folder))
+
+        vm.pinFolder(folder, to: profile)
+        let file = folder.appendingPathComponent(".claude-profile")
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "\(profile.name)\n")
+        XCTAssertNotNil(vm.pinResult)
+
+        try "Old\n# why: billing\n".write(to: file, atomically: true, encoding: .utf8)
+        XCTAssertEqual(try FolderPin.read(in: folder), "Old")
+        try FolderPin.write("New", in: folder)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "New\n# why: billing\n")
+    }
+}

@@ -16,8 +16,8 @@ public enum ProfileError: LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .nameEmpty: return "Profile name can't be empty."
-        case .nameTaken(let n): return "A profile named \"\(n)\" already exists."
+        case .nameEmpty: return "Profile name can’t be empty."
+        case .nameTaken(let n): return "A profile named “\(n)” already exists."
         case .nameInvalid(let m): return m
         case .noProfilesYet: return "No profiles configured yet."
         case .profileNotFound: return "Profile no longer exists."
@@ -38,20 +38,20 @@ public enum SignInError: LocalizedError, Equatable {
         switch self {
         case .desktopNotInstalled:
             return
-                "Claude Desktop isn't installed on this Mac. Download it from claude.ai/download, or sign in with the CLI only."
+                "Claude Desktop isn’t installed on this Mac. Download it from claude.ai/download, or sign in to Claude Code only."
         case .cliNotInstalled:
             return
-                "The claude CLI wasn't found on this Mac. Install Claude Code first (see docs.anthropic.com/claude-code), or sign in with Desktop only."
+                "Claude Code wasn’t found on this Mac. Install it first (see code.claude.com/docs), or sign in to Claude Desktop only."
         case .terminalAutomationDenied:
             return
                 "macOS blocked the app from controlling Terminal. Allow it under System Settings → Privacy & Security → Automation, then retry."
         case .terminalLaunchFailed(let reason):
-            return "Couldn't open Terminal for the CLI sign-in: \(reason)"
+            return "Couldn’t open Terminal to sign in to Claude Code: \(reason)"
         case .timedOut:
             return
-                "Timed out waiting for the Claude Desktop sign-in to complete. Retry when you're ready — the profile is still selected."
+                "The sign-in to Claude Desktop was not completed in time. Try again when you’re ready."
         case .desktopQuitUnexpectedly:
-            return "Claude Desktop quit before the sign-in completed. Retry to relaunch it."
+            return "Claude Desktop was closed before the sign-in was complete. Try again to open it."
         }
     }
 }
@@ -75,24 +75,32 @@ public final class ProfileManager {
     /// so tests can drive migration against a tmp dir without touching real
     /// user data.
     public let cliCanonicalPath: URL
+    /// Opens a terminal where the user completes `claude auth login`.
+    private let openCLILogin: CLILoginLauncher
     /// Path of the Desktop canonical mount point. See `cliCanonicalPath`.
     public let desktopCanonicalPath: URL
+
+    /// Receives the claude executable and the profile's config directory.
+    public typealias CLILoginLauncher = @MainActor (URL, URL) async throws -> Void
 
     public init(
         store: ProfileStore,
         symlinks: any SymlinkServicing = SymlinkService(),
         claudeApp: any ClaudeAppControlling = ClaudeAppController(),
-        surfaceLocator: any SurfaceLocator = SystemSurfaceLocator(),
+        surfaceLocator: (any SurfaceLocator)? = nil,
         configCopy: ConfigCopyService? = nil,
         cliCanonicalPath: URL = ProfileStore.claudeCLIPath,
         desktopCanonicalPath: URL = ProfileStore.claudeDesktopPath,
         layout: (any ProfileLayoutServicing)? = nil,
-        claudeCodeRunner: (any ClaudeCodeRunning)? = nil
+        claudeCodeRunner: (any ClaudeCodeRunning)? = nil,
+        openCLILogin: CLILoginLauncher? = nil
     ) {
         self.store = store
         self.symlinks = symlinks
         self.claudeApp = claudeApp
-        self.surfaceLocator = surfaceLocator
+        let claudeCandidates = ClaudeExecutableLocator.candidates(
+            profileCLIDirectories: store.profiles.map(store.cliDirectory))
+        self.surfaceLocator = surfaceLocator ?? SystemSurfaceLocator(cliCandidatePaths: claudeCandidates)
         self.configCopy =
             configCopy
             ?? ConfigCopyService(
@@ -100,15 +108,13 @@ public final class ProfileManager {
                     "CopyConfigRecovery", isDirectory: true))
         let runner =
             claudeCodeRunner
-            ?? ClaudeCodeRunner(
-                candidates: store.profiles.map {
-                    store.cliDirectory($0).appendingPathComponent("local/claude")
-                } + SystemSurfaceLocator.defaultCandidatePaths())
+            ?? ClaudeCodeRunner(candidates: claudeCandidates)
         self.claudeCodeRunner = runner
         self.credentials = CredentialsInspector(
             store: store,
             canonicalDesktopPath: desktopCanonicalPath,
             claudeCodeRunner: runner)
+        self.openCLILogin = openCLILogin ?? Self.openTerminalForCLILogin
         self.cliCanonicalPath = cliCanonicalPath
         self.desktopCanonicalPath = desktopCanonicalPath
         self.layout =
@@ -121,14 +127,27 @@ public final class ProfileManager {
 
     // MARK: - Migration
 
+    /// Health of the whole installation: the profile list and the folders.
+    public var layoutHealth: LayoutHealth {
+        if store.requiresMetadataRecovery {
+            return .recoveryRequired("The list of profiles could not be read")
+        }
+        let health = layout.health(activeProfileID: store.activeProfileID, profiles: store.profiles)
+        guard case .recoveryRequired = health, store.activeProfile == nil, !layout.hasPendingOperation(),
+            desktopOwnerProfile == nil
+        else { return health }
+        // Turned off on purpose, or never set up here: iCloud can bring the
+        // profile list to a new Mac before setup has run.
+        return store.profiles.contains { $0.id == store.disabledProfileID } ? .turnedOff : .migrationRequired
+    }
+
+    private var desktopOwnerProfile: Profile? {
+        layout.desktopOwner().flatMap { id in store.profiles.first { $0.id == id } }
+    }
+
     /// Inspect the canonical paths and report whether first-run migration is needed.
     public func migrationState() -> MigrationState {
-        switch layout.health(activeProfileID: store.activeProfileID, profiles: store.profiles) {
-        case .healthy:
-            return .notNeeded
-        case .migrationRequired, .recoveryRequired, .unsupportedFilesystem:
-            break
-        }
+        guard case .migrationRequired = layoutHealth else { return .notNeeded }
         let cliReal = symlinks.itemExists(cliCanonicalPath) && !symlinks.isSymlink(cliCanonicalPath)
         let desktopReal = symlinks.itemExists(desktopCanonicalPath) && !symlinks.isSymlink(desktopCanonicalPath)
         if !cliReal && !desktopReal,
@@ -140,97 +159,209 @@ public final class ProfileManager {
         return .needed(cliRealDir: cliReal, desktopRealDir: desktopReal)
     }
 
-    /// Back up and convert a stock or v1 symlink installation to the v2 physical
-    /// Desktop layout. Every mutating step is journaled and recoverable.
-    public func runFirstRunMigration(profileName: String = "default") throws {
-        guard !claudeApp.isClaudeRunning else { throw ProfileLayoutError.desktopStillRunning }
-        try preflightLegacyCLIProcesses()
-        if symlinks.isSymlink(cliCanonicalPath), symlinks.isSymlink(desktopCanonicalPath) {
-            guard let active = store.activeProfile else { throw ProfileError.noProfilesYet }
-            _ = try layout.createPreV2Backup(profiles: store.profiles)
-            try layout.migrateLegacyLayout(active: active, profiles: store.profiles)
-            try store.setActiveThrowing(active)
-            try layout.completeSwitchJournal()
-            store.appendLog("migration-v2: converted legacy symlink layout for \(active.name) (\(active.id))")
-            return
-        }
+    // MARK: - Repairs
 
-        // Fresh v2 adoption: keep Desktop at its canonical real path and move
-        // the existing CLI directory into the default profile. No symlinks are
-        // created for either surface.
-        if store.profiles.isEmpty {
-            let profile = Profile(name: try Self.normalizeProfileName(profileName))
-            _ = try layout.createPreV2Backup(profiles: [])
-            try store.upsertThrowing(profile)
-            try layout.adoptCurrentLayout(active: profile)
-            try store.setActiveThrowing(profile)
-            try layout.completeSwitchJournal()
-            store.appendLog("migration-v2: adopted default layout as \(profile.name) (\(profile.id))")
-            return
-        }
-
-        if let disabledID = store.disabledProfileID,
-            let profile = store.profiles.first(where: { $0.id == disabledID })
-        {
-            _ = try layout.createPreV2Backup(profiles: store.profiles)
-            try layout.adoptCurrentLayout(active: profile)
-            try store.setActiveThrowing(profile)
-            try layout.completeSwitchJournal()
-            store.appendLog("migration-v2: re-enabled profile \(profile.name) (\(profile.id))")
-            return
-        }
-
-        throw ProfileError.migrationConflict(
-            "The current layout is neither a valid v1 symlink layout nor an unconfigured v2 layout. Open Diagnose & Repair from the menu bar."
-        )
-
+    public enum DesktopRepair: Equatable, Sendable {
+        /// Claude's folder belongs to another known profile: record that one.
+        case activate(Profile)
+        /// Claude's folder is new, reset or missing: it becomes this profile's.
+        case claim(Profile)
     }
 
-    /// UI variant that performs the potentially large copy-on-write backup off
-    /// the main actor, then commits the short rename-based layout conversion.
-    public func runFirstRunMigrationAsync(profileName: String = "default") async throws {
+    /// How to get out of a state where the active profile and Claude Desktop's
+    /// folder no longer match. nil when that is not the problem.
+    public func desktopRepair() -> DesktopRepair? {
+        guard !store.requiresMetadataRecovery, !layout.hasPendingOperation(),
+            case .recoveryRequired = layoutHealth
+        else { return nil }
+        return desktopOwnerProfile.map(DesktopRepair.activate) ?? store.activeProfile.map(DesktopRepair.claim)
+    }
+
+    public func repairDesktop() throws {
+        switch desktopRepair() {
+        case .activate(let profile):
+            try store.setActiveThrowing(profile)
+            store.appendLog("repair: Claude Desktop’s folder belongs to \(profile.name) (\(profile.id))")
+        case .claim(let profile):
+            try layout.claimDesktop(for: profile)
+            store.appendLog("repair: Claude Desktop’s folder now belongs to \(profile.name) (\(profile.id))")
+        case nil:
+            break
+        }
+    }
+
+    public func repairProfileList() throws {
+        try store.recoverMetadataThrowing(activeOnDisk: layout.desktopOwner())
+        store.appendLog("repair: restored the list of profiles (\(store.profiles.count))")
+    }
+
+    /// Run a journaled operation. If it stops half-way, finish or roll it back
+    /// at once instead of leaving the app locked until the next launch. Only
+    /// throws when the operation did not end up done.
+    private func commitJournaled(_ operation: () throws -> Void, isDone: () -> Bool) throws {
+        do {
+            try operation()
+            try layout.completeSwitchJournal()
+        } catch {
+            store.appendLog("recovery: an operation stopped: \(error.localizedDescription)")
+            guard layout.hasPendingOperation(), (try? recoverLayoutIfNeeded()) != nil else { throw error }
+            guard isDone() else {
+                var reason = error.localizedDescription
+                if case ProfileLayoutError.pendingRecovery(let detail) = error { reason = detail }
+                throw ProfileLayoutError.undone(reason)
+            }
+        }
+    }
+
+    // MARK: - First-time setup
+
+    public enum Setup: Equatable, Sendable {
+        /// Convert the symlink layout of version 1.
+        case convert(Profile)
+        /// Make the current Claude folders the first profile.
+        case adopt
+        /// Turn profiles on again after they were turned off.
+        case turnOn(Profile)
+    }
+
+    private func requiredSetup() throws -> Setup {
+        guard !store.requiresMetadataRecovery else { throw ProfileStoreError.recoveryRequired }
         guard !claudeApp.isClaudeRunning else { throw ProfileLayoutError.desktopStillRunning }
         try preflightLegacyCLIProcesses()
-        let profiles = store.profiles
-        let layout = self.layout
+        let setup = try plannedSetup()
+        if case .convert = setup { return setup }
+        try layout.checkAdoptable()
+        return setup
+    }
+
+    /// Which kind of setup this Mac needs.
+    public func plannedSetup() throws -> Setup {
         if symlinks.isSymlink(cliCanonicalPath), symlinks.isSymlink(desktopCanonicalPath) {
             guard let active = store.activeProfile else { throw ProfileError.noProfilesYet }
-            _ = try await Task.detached(priority: .userInitiated) {
-                try layout.createPreV2Backup(profiles: profiles)
-            }.value
-            try layout.migrateLegacyLayout(active: active, profiles: profiles)
-            try store.setActiveThrowing(active)
-            try layout.completeSwitchJournal()
-            store.appendLog("migration-v2: converted legacy symlink layout for \(active.name) (\(active.id))")
-            return
+            return .convert(active)
         }
-        if profiles.isEmpty {
-            let profile = Profile(name: try Self.normalizeProfileName(profileName))
-            _ = try await Task.detached(priority: .userInitiated) {
-                try layout.createPreV2Backup(profiles: [])
-            }.value
-            try store.upsertThrowing(profile)
-            try layout.adoptCurrentLayout(active: profile)
-            try store.setActiveThrowing(profile)
-            try layout.completeSwitchJournal()
-            store.appendLog("migration-v2: adopted default layout as \(profile.name) (\(profile.id))")
-            return
-        }
-        if let disabledID = store.disabledProfileID,
-            let profile = profiles.first(where: { $0.id == disabledID })
-        {
-            _ = try await Task.detached(priority: .userInitiated) {
-                try layout.createPreV2Backup(profiles: profiles)
-            }.value
-            try layout.adoptCurrentLayout(active: profile)
-            try store.setActiveThrowing(profile)
-            try layout.completeSwitchJournal()
-            store.appendLog("migration-v2: re-enabled profile \(profile.name) (\(profile.id))")
-            return
-        }
+        if let profile = store.profiles.first(where: { $0.id == store.disabledProfileID }) { return .turnOn(profile) }
+        if store.activeProfile == nil { return .adopt }
         throw ProfileError.migrationConflict(
-            "The current layout is neither a valid v1 symlink layout nor an unconfigured v2 layout. Open Diagnose & Repair from the menu bar."
+            "Claude’s folders are not in a state that setup can work with. Open Diagnose & Repair from the menu bar."
         )
+    }
+
+    /// First-time setup, upgrade from version 1, or turning profiles on again.
+    /// Every step is journaled and recoverable, and starts with a full backup.
+    public func runFirstRunMigration(profileName: String = "default") throws {
+        let setup = try requiredSetup()
+        let name = try Self.normalizeProfileName(profileName)
+        _ = try layout.createPreV2Backup(profiles: store.profiles)
+        try commit(setup, profileName: name)
+    }
+
+    /// Makes the potentially large backup off the main actor, then commits the
+    /// short rename-based conversion.
+    public func runFirstRunMigrationAsync(profileName: String = "default") async throws {
+        let setup = try requiredSetup()
+        let name = try Self.normalizeProfileName(profileName)
+        let layout = self.layout
+        let profiles = store.profiles
+        _ = try await Task.detached(priority: .userInitiated) {
+            try layout.createPreV2Backup(profiles: profiles)
+        }.value
+        try commit(setup, profileName: name)
+    }
+
+    private func commit(_ setup: Setup, profileName: String) throws {
+        let active: Profile
+        switch setup {
+        case .convert(let profile), .turnOn(let profile):
+            active = profile
+        case .adopt:
+            active = Profile(name: store.unusedName(profileName), colorHex: store.unusedColor())
+            try store.upsertThrowing(active)
+        }
+        do {
+            try commitJournaled {
+                if case .convert = setup {
+                    try layout.migrateLegacyLayout(active: active, profiles: store.profiles)
+                } else {
+                    try layout.adoptCurrentLayout(active: active)
+                }
+                try store.setActiveThrowing(active)
+            } isDone: {
+                layoutHealth == .healthy
+            }
+        } catch {
+            // Don't leave a new profile without any data behind.
+            if setup == .adopt, !layout.hasPendingOperation(), !symlinks.itemExists(store.cliDirectory(active)) {
+                store.remove(active)
+            }
+            throw error
+        }
+        store.appendLog("setup: active profile is \(active.name) (\(active.id))")
+        if case .turnOn = setup {
+            carryOverTerminalData(to: active, replacingOlder: true)
+        } else {
+            carryOverTerminalData(to: active)
+        }
+    }
+
+    /// Lies outside `~/.claude` and holds the MCP servers and trusted projects.
+    /// Claude Code reads it without a profile; a profile has its own copy.
+    private var standardTerminalData: URL {
+        cliCanonicalPath.deletingLastPathComponent().appendingPathComponent(".claude.json")
+    }
+
+    /// Start the profile off with the current terminal data. The original
+    /// stays. Never fails the finished setup.
+    private func carryOverTerminalData(to active: Profile, replacingOlder: Bool = false) {
+        let copy = store.cliDirectory(active).appendingPathComponent(".claude.json")
+        func modified(_ url: URL) -> Date {
+            let attributes = try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)
+            return attributes?[.modificationDate] as? Date ?? .distantPast
+        }
+        do {
+            if symlinks.itemExists(standardTerminalData),
+                !symlinks.itemExists(copy) || replacingOlder && modified(standardTerminalData) > modified(copy)
+            {
+                try replace(copy, with: standardTerminalData)
+            }
+            for profile in store.profiles {
+                try PluginPaths.repair(in: store.cliDirectory(profile))
+            }
+        } catch {
+            store.appendLog("setup: could not carry over all terminal settings: \(error.localizedDescription)")
+        }
+    }
+
+    /// The way back when profiles are turned off: the profile's copy came along
+    /// into `~/.claude`, where Claude Code doesn't look. Never fails.
+    private func handBackTerminalData() {
+        let copy = cliCanonicalPath.appendingPathComponent(".claude.json")
+        guard symlinks.itemExists(copy) else { return }
+        do {
+            try replace(standardTerminalData, with: copy)
+            try FileManager.default.removeItem(at: copy)
+        } catch {
+            store.appendLog("restore: could not hand back all terminal settings: \(error.localizedDescription)")
+        }
+    }
+
+    /// What is replaced is kept next to it. A link stays a link.
+    private func replace(_ file: URL, with source: URL) throws {
+        let fm = FileManager.default
+        let data = try Data(contentsOf: source)
+        let target = file.resolvingSymlinksInPath()
+        if fm.fileExists(atPath: target.path) {
+            if try Data(contentsOf: target) == data { return }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyyMMdd-HHmmss"
+            let backup =
+                "\(file.lastPathComponent).backup-\(formatter.string(from: .now))-\(UUID().uuidString.prefix(4))"
+            try fm.copyItem(at: target, to: file.deletingLastPathComponent().appendingPathComponent(backup))
+        }
+        try data.write(to: target, options: .atomic)
+        // It can hold keys.
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
     }
 
     @discardableResult
@@ -252,6 +383,7 @@ public final class ProfileManager {
             store.appendLog("recovery: active Desktop profile is \(recovered.name) (\(recovered.id))")
         case .disabled:
             try store.markDisabledThrowing(recovered)
+            handBackTerminalData()
             store.appendLog("recovery: completed default-layout restore for \(recovered.name) (\(recovered.id))")
         case .restoredBackup:
             guard store.activeProfileID == recovered.id else {
@@ -273,10 +405,19 @@ public final class ProfileManager {
         if claudeApp.isClaudeRunning {
             guard await claudeApp.quitClaude() else { throw ProfileLayoutError.desktopStillRunning }
         }
-        try layout.restoreDefaultLayout(active: targetProfile)
-        try store.markDisabledThrowing(targetProfile)
-        try layout.completeSwitchJournal()
+        try commitJournaled {
+            try layout.restoreDefaultLayout(active: targetProfile)
+            try store.markDisabledThrowing(targetProfile)
+        } isDone: {
+            store.disabledProfileID == targetProfile.id
+        }
         store.appendLog("restore: \(targetProfile.name) (\(targetProfile.id))")
+        handBackTerminalData()
+        do {
+            try PluginPaths.repair(in: cliCanonicalPath)
+        } catch {
+            store.appendLog("restore: could not update plugin paths: \(error.localizedDescription)")
+        }
     }
 
     public func restorePreV2Backup(_ backup: MigrationBackup) async throws {
@@ -284,15 +425,25 @@ public final class ProfileManager {
             guard await claudeApp.quitClaude() else { throw ProfileLayoutError.desktopStillRunning }
         }
         try preflightLegacyCLIProcesses()
-        let restoredID = try layout.restorePreV2Backup(backup, currentActiveID: store.activeProfileID)
-        store.load()
-        guard store.activeProfileID == restoredID,
-            let restored = store.profiles.first(where: { $0.id == restoredID })
-        else {
-            throw ProfileLayoutError.pendingRecovery("restored metadata could not be loaded")
+        // Verifying and copying a backup can take minutes.
+        let layout = self.layout
+        let currentID = store.activeProfileID
+        do {
+            let restoredID = try await Task.detached(priority: .userInitiated) {
+                try layout.restorePreV2Backup(backup, currentActiveID: currentID)
+            }.value
+            store.load()
+            guard store.activeProfileID == restoredID else {
+                throw ProfileLayoutError.pendingRecovery("restored metadata could not be loaded")
+            }
+            try layout.completeSwitchJournal()
+        } catch {
+            // The journal lets recovery finish what was started.
+            guard layout.hasPendingOperation(), (try? recoverLayoutIfNeeded()) != nil else { throw error }
         }
-        try layout.completeSwitchJournal()
-        store.appendLog("restore-backup: \(backup.directory.lastPathComponent), active \(restored.name)")
+        if let active = store.activeProfile { carryOverTerminalData(to: active) }
+        store.appendLog(
+            "restore-backup: \(backup.directory.lastPathComponent), active \(store.activeProfile?.name ?? "none")")
     }
 
     public func recoverConfigCopyIfNeeded() throws {
@@ -313,7 +464,7 @@ public final class ProfileManager {
         }
         let forbidden = CharacterSet.controlCharacters.union(.newlines)
         guard trimmed.unicodeScalars.allSatisfy({ !forbidden.contains($0) }) else {
-            throw ProfileError.nameInvalid("Profile names can't contain control characters.")
+            throw ProfileError.nameInvalid("Profile names can’t contain control characters.")
         }
         return trimmed
     }
@@ -327,7 +478,7 @@ public final class ProfileManager {
         }) {
             throw ProfileError.nameTaken(trimmed)
         }
-        let profile = Profile(name: trimmed)
+        let profile = Profile(name: trimmed, colorHex: store.unusedColor())
         try layout.prepareNewProfile(profile)
         try store.upsertThrowing(profile)
         store.appendLog("create: \(profile.name) (\(profile.id))")
@@ -368,7 +519,7 @@ public final class ProfileManager {
     /// Delete a non-active profile. Its on-disk data is moved to the Trash.
     public func delete(_ profile: Profile) throws {
         if store.activeProfileID == profile.id {
-            throw ProfileError.migrationConflict("Can't delete the active profile.")
+            throw ProfileError.migrationConflict("Can’t delete the active profile.")
         }
         let dir = store.profileDirectory(profile)
         if symlinks.itemExists(dir) {
@@ -415,18 +566,27 @@ public final class ProfileManager {
             return SwitchResult(switched: false, desktopRelaunched: false)
         }
 
-        guard case .healthy = layout.health(activeProfileID: store.activeProfileID, profiles: store.profiles) else {
-            throw ProfileLayoutError.migrationRequired
-        }
+        guard !store.requiresMetadataRecovery else { throw ProfileStoreError.recoveryRequired }
+        guard case .healthy = layoutHealth else { throw ProfileLayoutError.migrationRequired }
         guard let previous = store.activeProfile else { throw ProfileLayoutError.noActiveProfile }
 
         let wasRunning = claudeApp.isClaudeRunning
         if wasRunning {
             guard await claudeApp.quitClaude() else { throw ProfileLayoutError.desktopStillRunning }
         }
-        try layout.switchDesktop(from: previous, to: profile)
-        try store.setActiveThrowing(profile)
-        try layout.completeSwitchJournal()
+        do {
+            try commitJournaled {
+                try layout.switchDesktop(from: previous, to: profile)
+                try store.setActiveThrowing(profile)
+            } isDone: {
+                store.activeProfileID == profile.id
+            }
+        } catch {
+            // Put things back the way the user had them, unless the folders
+            // still need repair: Desktop must not write into those.
+            if wasRunning, layoutHealth == .healthy { try? await claudeApp.launchClaude() }
+            throw error
+        }
         store.appendLog("switch: -> \(profile.name) (\(profile.id))")
 
         if relaunchDesktop, wasRunning {
@@ -456,7 +616,6 @@ public final class ProfileManager {
         case launchingDesktop
         case waitingForDesktop
         case launchingCLI
-        case waitingForCLI
         case done
     }
 
@@ -506,17 +665,14 @@ public final class ProfileManager {
             try await runDesktopSignIn(profile: profile, timeout: timeout, phase: phase)
         case .cli:
             phase?(.launchingCLI)
-            try await openTerminalForCLILogin(
-                claudePath: cliPath!, configDirectory: store.cliDirectory(profile))
-        // Terminal owns the interactive OAuth flow. The UI refreshes
-        // profile-scoped `claude auth status --json` after launch.
+            try await openCLILogin(cliPath!, store.cliDirectory(profile))
         case .both:
             try await runDesktopSignIn(profile: profile, timeout: timeout, phase: phase)
             phase?(.launchingCLI)
-            try await openTerminalForCLILogin(
-                claudePath: cliPath!, configDirectory: store.cliDirectory(profile))
-        // Don't block the app while Terminal owns the interactive flow.
+            try await openCLILogin(cliPath!, store.cliDirectory(profile))
         }
+        // The terminal owns the rest of the CLI flow, which can take minutes.
+        // The caller follows it with `waitForCLISignIn` without blocking the app.
 
         phase?(.done)
         store.appendLog("signin: \(method) for \(profile.name)")
@@ -540,6 +696,25 @@ public final class ProfileManager {
         case .desktopExited: throw SignInError.desktopQuitUnexpectedly
         case .cancelled: throw CancellationError()
         }
+    }
+
+    /// Follow a sign-in the user completes in the terminal. Returns true once
+    /// Claude Code reports the profile as signed in, false when `timeout`
+    /// passes or the surrounding task is cancelled.
+    public func waitForCLISignIn(
+        _ profile: Profile, timeout: TimeInterval = 600, pollInterval: TimeInterval = 2
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        await credentials.invalidateCLIStatus(for: profile)
+        while !Task.isCancelled, Date() < deadline {
+            if await credentials.statusWithKeychain(for: profile, activeProfileID: store.activeProfileID)
+                .cli.isSignedIn
+            {
+                return true
+            }
+            try? await Task.sleep(for: .seconds(pollInterval))
+        }
+        return false
     }
 
     enum CredentialWaitResult {
@@ -602,7 +777,7 @@ public final class ProfileManager {
                 in: layout.desktopDirectory(for: profile, activeProfileID: store.activeProfileID)) == .unreadable
             {
                 throw ProfileError.migrationConflict(
-                    "Couldn't sign out Desktop: this profile's config.json is unreadable. Delete it manually (or re-sign-in first), then retry."
+                    "Couldn’t sign out of Claude Desktop, because this profile’s config.json is damaged. Sign in again first, then sign out."
                 )
             }
         }
@@ -695,17 +870,23 @@ public final class ProfileManager {
     public func copyConfigPlan(
         from source: Profile, to target: Profile,
         categories: Set<CopyCategory>, mode: CopyMode
-    ) throws -> CopyPlan {
+    ) async throws -> CopyPlan {
         guard source.id != target.id else { throw ConfigCopyError.sourceEqualsTarget }
         guard store.profiles.contains(where: { $0.id == source.id }),
             store.profiles.contains(where: { $0.id == target.id })
         else { throw ProfileError.profileNotFound }
-        return try configCopy.plan(
-            sourceCLI: store.cliDirectory(source),
-            sourceDesktop: layout.desktopDirectory(for: source, activeProfileID: store.activeProfileID),
-            targetCLI: store.cliDirectory(target),
-            targetDesktop: layout.desktopDirectory(for: target, activeProfileID: store.activeProfileID),
-            categories: categories, mode: mode)
+        // Comparing plugin folders reads thousands of files.
+        let service = configCopy
+        let sourceCLI = store.cliDirectory(source)
+        let sourceDesktop = layout.desktopDirectory(for: source, activeProfileID: store.activeProfileID)
+        let targetCLI = store.cliDirectory(target)
+        let targetDesktop = layout.desktopDirectory(for: target, activeProfileID: store.activeProfileID)
+        return try await Task.detached(priority: .userInitiated) {
+            try service.plan(
+                sourceCLI: sourceCLI, sourceDesktop: sourceDesktop,
+                targetCLI: targetCLI, targetDesktop: targetDesktop,
+                categories: categories, mode: mode)
+        }.value
     }
 
     /// Apply a copy plan. Quits Claude Desktop first only when the plan will
@@ -737,10 +918,10 @@ public final class ProfileManager {
     /// Using the absolute path (instead of relying on the Terminal session's
     /// PATH) makes "command not found" impossible. Failures — most notably the
     /// user denying the Automation permission — are thrown, not logged.
-    private func openTerminalForCLILogin(claudePath: URL, configDirectory: URL) async throws {
-        let script = Self.cliLoginScript(claudePath: claudePath, configDirectory: configDirectory)
-        let result = await Self.runOSAScript(script)
-        if let error = Self.mapOSAScriptFailure(status: result.status, stderr: result.stderr) {
+    private static func openTerminalForCLILogin(claudePath: URL, configDirectory: URL) async throws {
+        let script = cliLoginScript(claudePath: claudePath, configDirectory: configDirectory)
+        let result = await runOSAScript(script)
+        if let error = mapOSAScriptFailure(status: result.status, stderr: result.stderr) {
             throw error
         }
     }

@@ -58,7 +58,9 @@ final class DiagnosticsServiceTests: XCTestCase {
             shellIsZshOverride: true,
             bashrcOverride: home.appendingPathComponent(".bashrc"),
             bashProfileOverride: home.appendingPathComponent(".bash_profile"),
-            fishConfigOverride: home.appendingPathComponent(".config/fish/conf.d/claude-profile-switcher.fish"))
+            fishConfigOverride: home.appendingPathComponent(".config/fish/conf.d/claude-profile-switcher.fish"),
+            // Any signed executable will do.
+            dispatcherSourceOverride: URL(fileURLWithPath: "/usr/bin/true"))
         let service = DiagnosticsService(manager: manager, shellIntegration: shell, home: home)
         return Harness(
             service: service,
@@ -336,5 +338,91 @@ final class DiagnosticsServiceTests: XCTestCase {
         try fm.createSymbolicLink(
             atPath: h.desktop.appendingPathComponent("Preferences").path, withDestinationPath: "/tmp/elsewhere")
         XCTAssertTrue(h.service.run().contains { $0.id.hasPrefix("desktop.") })
+    }
+
+    // MARK: - Recovery findings
+
+    private func findings(_ h: Harness, _ id: String) -> [DiagnosticFinding] {
+        h.service.run().filter { $0.id.hasPrefix(id) }
+    }
+
+    func testDamagedProfileListIsReportedAndRepairable() throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        try "damaged".write(to: h.store.profilesFileURL, atomically: true, encoding: .utf8)
+        h.store.load()
+        let finding = try XCTUnwrap(findings(h, "metadata").first)
+        XCTAssertEqual(finding.repair, .restoreProfileList)
+        try h.service.apply(.restoreProfileList)
+        XCTAssertTrue(findings(h, "metadata").isEmpty)
+        XCTAssertEqual(h.store.activeProfileID, h.active.id)
+    }
+
+    func testProfileListFromANewerVersionIsNeverReplaced() throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        try #"{"schemaVersion":99,"profiles":[]}"#.write(
+            to: h.store.profilesFileURL, atomically: true, encoding: .utf8)
+        h.store.load()
+        XCTAssertEqual(h.store.metadataProblem, .newerVersion)
+        XCTAssertNil(try XCTUnwrap(findings(h, "metadata").first).repair)
+        XCTAssertThrowsError(try h.manager.repairProfileList())
+    }
+
+    func testResetClaudeFolderOffersARepair() throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        try fm.removeItem(at: h.desktop)
+        XCTAssertEqual(findings(h, "layout").first?.repair, .useCurrentDesktop)
+        try h.service.apply(.useCurrentDesktop)
+        XCTAssertEqual(h.manager.layoutHealth, .healthy)
+    }
+
+    func testTurnedOffIsNotAProblem() async throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        try await h.manager.disableAndRestore(targetProfile: h.active)
+        XCTAssertEqual(findings(h, "layout").map(\.severity), [.ok])
+    }
+
+    func testStalePluginPathsAreCorrectedOnlyWhenThePluginExists() throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        let cli = h.store.cliDirectory(h.inactive)
+        try write("x", to: cli.appendingPathComponent("plugins/cache/market/here/1.0/plugin.json"))
+        let manifest = cli.appendingPathComponent("plugins/installed_plugins.json")
+        try write(
+            #"{"plugins":{"b":[{"installPath":"/old/plugins/cache/market/here/1.0"}],"a":[{"installPath":"/old/plugins/cache/market/gone/1.0"}]}}"#,
+            to: manifest)
+
+        XCTAssertEqual(findings(h, "plugins").map(\.repair), [.relinkPlugins(profileID: h.inactive.id)])
+        try h.service.apply(.relinkPlugins(profileID: h.inactive.id))
+
+        XCTAssertTrue(findings(h, "plugins").isEmpty)
+        XCTAssertEqual(
+            try String(contentsOf: manifest),
+            #"{"plugins":{"b":[{"installPath":"\#(cli.path)/plugins/cache/market/here/1.0"}],"a":[{"installPath":"/old/plugins/cache/market/gone/1.0"}]}}"#
+        )
+    }
+
+    func testOutdatedDispatcherIsReported() throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        try h.service.shellIntegration.installAllSupportedShells()
+        XCTAssertTrue(findings(h, "shell.outdated").isEmpty)
+        let installed = h.service.shellIntegration.dispatcherURL
+        try fm.removeItem(at: installed)
+        try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/false"), to: installed)
+        XCTAssertEqual(findings(h, "shell.outdated").first?.repair, .reinstallShellIntegration)
+    }
+
+    func testBashProfileThatHidesProfileIsExplainedOnly() throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        try h.service.shellIntegration.installAllSupportedShells()
+        XCTAssertTrue(findings(h, "shell.bash-profile").isEmpty)
+        try write("export IMPORTANT=1\n", to: h.home.appendingPathComponent(".profile"))
+        let finding = try XCTUnwrap(findings(h, "shell.bash-profile").first)
+        XCTAssertNil(finding.repair)
     }
 }

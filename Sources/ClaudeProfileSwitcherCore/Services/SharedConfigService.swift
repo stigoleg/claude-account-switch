@@ -37,7 +37,7 @@ public enum SharedConfigError: LocalizedError, Equatable {
                 "\(path) was edited after it was installed. Nothing was changed; confirm overwriting the edits to update it."
         case .profileNotSetUp(let path):
             return
-                "The profile's Claude Code folder does not exist yet (\(path)). Set the profile up on this Mac first."
+                "The profile’s Claude Code folder does not exist yet (\(path)). Set the profile up on this Mac first."
         case .invalidSettings(let path):
             return "\(path) is not valid JSON. Nothing was changed; fix or remove the file and try again."
         case .ioFailure(let message):
@@ -216,36 +216,88 @@ public struct SharedConfigService: Sendable {
     /// owned settings keys. `yolo`: true sets both permission keys, false
     /// removes them while they hold the yolo values, nil leaves them alone.
     /// Idempotent. Returns the deploy outcome (where an edited copy was kept).
+    ///
+    /// A new deployed copy reaches every profile that links to it, so those are
+    /// brought along. Their own files are never replaced, and a problem in one
+    /// of them shows in its status instead of stopping this install.
     @discardableResult
     public func install(profileID: UUID, yolo: Bool?, overwriteLocalEdits: Bool = false) throws
         -> SharedConfigDeployOutcome
     {
         let cli = cliDirectory(profileID)
         guard kind(cli) == .directory else { throw SharedConfigError.profileNotSetUp(cli.path) }
-        let settingsURL = cli.appendingPathComponent(Self.settingsFile)
         // Validate everything that can fail before changing anything.
-        let original = try readSettings(settingsURL)
+        _ = try readSettings(cli.appendingPathComponent(Self.settingsFile))
         let fragment = try loadFragment()
+        let others = profilesUsingSetup().filter { $0.path != cli.path }
         let outcome = try deploy(overwriteLocalEdits: overwriteLocalEdits)
+        var previous: URL?
+        if case .deployed(let kept) = outcome { previous = kept }
 
+        try apply(to: cli, fragment: fragment, yolo: yolo, replacingOwnFiles: true, previous: previous)
+        if outcome != .unchanged {
+            for other in others {
+                try? apply(to: other, fragment: fragment, yolo: nil, replacingOwnFiles: false, previous: previous)
+            }
+        }
+        return outcome
+    }
+
+    /// Update the deployed copy and relink every profile that uses it.
+    @discardableResult
+    public func updateAll(overwriteLocalEdits: Bool = false) throws -> SharedConfigDeployOutcome {
+        let fragment = try loadFragment()
+        let profiles = profilesUsingSetup()
+        let outcome = try deploy(overwriteLocalEdits: overwriteLocalEdits)
+        var previous: URL?
+        if case .deployed(let kept) = outcome { previous = kept }
+        for cli in profiles {
+            try apply(to: cli, fragment: fragment, yolo: nil, replacingOwnFiles: true, previous: previous)
+        }
+        return outcome
+    }
+
+    private func profilesUsingSetup() -> [URL] {
+        entries(in: profilesDirectory).compactMap { name in
+            guard let id = UUID(uuidString: name), status(profileID: id) != .notInstalled else { return nil }
+            return cliDirectory(id)
+        }
+    }
+
+    /// `previous` is the edited copy an update replaced. Skills that are no
+    /// longer shipped move from there into the profile, so that nothing the
+    /// user wrote or relied on disappears.
+    private func apply(
+        to cli: URL, fragment: [String: Any], yolo: Bool?, replacingOwnFiles: Bool, previous: URL?
+    ) throws {
+        let settingsURL = cli.appendingPathComponent(Self.settingsFile)
+        let original = try readSettings(settingsURL)
         let stamp = Self.timestamp()
         do {
-            try link(cli.appendingPathComponent(Self.claudeMDFile), to: deployed(Self.claudeMDFile), stamp: stamp)
-            try link(
-                cli.appendingPathComponent(Self.agentsDirectory), to: deployed(Self.agentsDirectory), stamp: stamp)
+            func relink(_ relative: String, backupName: String) throws {
+                let url = cli.appendingPathComponent(relative)
+                if !replacingOwnFiles, ![.missing, .symlink].contains(kind(url)) { return }
+                try link(url, to: deployed(relative), backup: cli.appendingPathComponent(backupName))
+            }
+            try relink(Self.claudeMDFile, backupName: "\(Self.claudeMDFile).backup-\(stamp)")
+            try relink(Self.agentsDirectory, backupName: "\(Self.agentsDirectory).backup-\(stamp)")
             let skills = cli.appendingPathComponent(Self.skillsDirectory, isDirectory: true)
             try fm.createDirectory(at: skills, withIntermediateDirectories: true)
             for name in skillNames(in: deployedURL) {
-                try link(
-                    skills.appendingPathComponent(name),
-                    to: deployed("\(Self.skillsDirectory)/\(name)"),
-                    stamp: stamp)
+                // Outside skills/, or Claude Code would load the backup too.
+                try relink(
+                    "\(Self.skillsDirectory)/\(name)",
+                    backupName: "\(Self.skillsDirectory).backup-\(stamp)/\(name)")
             }
             // Links left behind by skills removed from the shared set.
             for name in entries(in: skills) {
                 let url = skills.appendingPathComponent(name)
-                if pointsIntoDeployed(url, under: Self.skillsDirectory + "/"), !targetExists(url) {
-                    try fm.removeItem(at: url)
+                guard pointsIntoDeployed(url, under: Self.skillsDirectory + "/"), !targetExists(url) else { continue }
+                try fm.removeItem(at: url)
+                if let retired = previous?.appendingPathComponent("\(Self.skillsDirectory)/\(name)"),
+                    kind(retired) == .directory
+                {
+                    try fm.copyItem(at: retired, to: url)
                 }
             }
         } catch {
@@ -282,7 +334,6 @@ public struct SharedConfigService: Sendable {
             break
         }
         try writeSettings(settings, original: original, to: settingsURL, stamp: stamp)
-        return outcome
     }
 
     /// True only when both permission keys hold the yolo values.
@@ -554,8 +605,8 @@ public struct SharedConfigService: Sendable {
     }
 
     /// Point `url` at `target`. A different link is replaced; a real file or
-    /// directory is renamed to `<name>.backup-<stamp>` first.
-    private func link(_ url: URL, to target: URL, stamp: String) throws {
+    /// directory is moved to `backup` first.
+    private func link(_ url: URL, to target: URL, backup: URL) throws {
         switch kind(url) {
         case .missing:
             break
@@ -563,7 +614,8 @@ public struct SharedConfigService: Sendable {
             if linkDestination(url) == target.path { return }
             try fm.removeItem(at: url)
         default:
-            try fm.moveItem(at: url, to: unique(url.appendingPathExtension("backup-\(stamp)")))
+            try fm.createDirectory(at: backup.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.moveItem(at: url, to: unique(backup))
         }
         try fm.createSymbolicLink(atPath: url.path, withDestinationPath: target.path)
     }

@@ -8,9 +8,10 @@ public enum ClaudeAppError: LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .desktopNotInstalled:
-            return "Claude Desktop is not installed. Download it from claude.ai/download, or use a CLI-only sign-in."
+            return
+                "Claude Desktop is not installed. Download it from claude.ai/download, or sign in to Claude Code only."
         case .launchFailed(let reason):
-            return "Couldn't launch Claude Desktop: \(reason)"
+            return "Couldn’t launch Claude Desktop: \(reason)"
         }
     }
 }

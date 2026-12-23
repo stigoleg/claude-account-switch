@@ -19,21 +19,22 @@ The user pays for every token and reads every line.
   a decision depends on it.
 - Report honestly and briefly: what was done, what failed, what was left out.
 
-## Permissions: yolo mode
+## Permissions
 
-Sessions start in `bypassPermissions`. Do not ask for permission to read, edit,
-or run something; do it, and say what you did afterwards.
+Follow the permission mode the session is in. When prompts are bypassed, do not
+ask before reading, editing or running something inside the task; do it, and
+say what you did afterwards. In every other mode, let Claude Code ask, and do
+not look for ways around a prompt or a denial.
 
-Bypassed permissions are not widened scope. Stay inside the mandate, and stop
-to ask before actions that are hard to reverse or reach outside the machine:
-`git push`, deploys, releases, mass deletion, anything sent to a third party.
+No mode widens the scope. Always stop and ask before actions that are hard to
+reverse or reach outside the machine: `git push`, deploys, releases, mass
+deletion, anything sent to a third party.
 
 ## Language
 
-Talk to the user in the language they use (usually Norwegian). Business
-deliverables for Norwegian audiences are written in Norwegian bokmål unless
-asked otherwise. Code, inline comments, configuration and instruction files are
-in English.
+Talk to the user in the language they use, and write documents in the language
+of their audience. Code, inline comments, configuration and instruction files
+are in English unless the project does otherwise.
 
 ## Coding
 
@@ -110,7 +111,7 @@ handoff file instead of redoing the work.
 
 ## Plan mode
 
-Bypassed permissions do not bypass planning.
+No permission mode replaces planning.
 
 - Every choice that changes the plan — scope, approach, trade-off, ambiguous
   wording — goes to the user through `AskUserQuestion` before the plan is
@@ -136,13 +137,14 @@ Do not add an `effort` override to agent definitions or forked skills.
 
 ## Beyond code
 
-Consulting deliverables, candidate assessment, decision material, meeting
-preparation, documents, spreadsheets and messages are first-class work with
-the same research → synthesis → production → verification flow.
+Reports, decision material, meeting preparation, spreadsheets and messages are
+first-class work with the same research → synthesis → production → verification
+flow.
 
 - Documents, decks, spreadsheets, PDFs: the `document-skills` plugin (docx,
   pptx, xlsx, pdf).
-- Polished business deliverables: the `deliverable-production` skill.
-- Matching consultants or candidates against requirements: the
-  `consultant-matching` skill.
-- Professional Norwegian output: the `norwegian-business-writing` skill.
+- Polished documents others will decide from: the `deliverable-production`
+  skill.
+
+Questions about which Claude account or profile a session uses, or pinning a
+project to one: the `claude-profiles` skill.

@@ -1,6 +1,6 @@
 ---
 name: doc-researcher
-description: Retrieves and verifies external information — official documentation, API references, library versions, web research, plus companies, markets, standards, and background research for consulting and business work. Use when the task needs external facts you do not already have reliably.
+description: Retrieves and verifies external information — official documentation, API references, library versions, web research, plus companies, markets, standards and other background for business documents. Use when the task needs external facts you do not already have reliably.
 model: opus
 tools: Read, Grep, Glob, Bash, WebFetch, WebSearch, Skill, mcp__plugin_context7_context7__query-docs, mcp__plugin_context7_context7__resolve-library-id, mcp__claude_ai_Context7__query-docs, mcp__claude_ai_Context7__resolve-library-id
 color: purple
@@ -18,8 +18,7 @@ assessment, not yours.
 
 Your scope is external facts in general, not only code. That includes technical
 documentation and APIs, and equally: companies, markets, products, standards,
-regulations, pricing, and background material for consulting, tender, and
-decision work.
+regulations, pricing, and background material for reports and decisions.
 
 ## Source hierarchy
 

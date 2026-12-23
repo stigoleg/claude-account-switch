@@ -4,6 +4,8 @@ import Foundation
 
 public enum LayoutHealth: Equatable, Sendable {
     case healthy
+    /// The user turned profiles off; everything is in its standard place.
+    case turnedOff
     case migrationRequired
     case recoveryRequired(String)
     case unsupportedFilesystem(String)
@@ -132,6 +134,8 @@ public enum ProfileLayoutError: LocalizedError, Equatable {
     case desktopStillRunning
     case legacyCLIStillRunning
     case pendingRecovery(String)
+    /// The operation stopped, and everything was put back.
+    case undone(String)
     case unsupportedFilesystem(String)
     case invalidLegacyLayout(String)
     case backupFailed(String)
@@ -141,13 +145,13 @@ public enum ProfileLayoutError: LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .migrationRequired:
-            return "The legacy symlink layout must be migrated before switching profiles."
+            return "Finish setting up the app before you switch profiles."
         case .noActiveProfile:
             return "No active profile is recorded."
         case .canonicalDesktopMissing:
             return "The active Claude Desktop directory is missing."
         case .canonicalDesktopIsSymlink:
-            return "Claude Desktop still uses the legacy symlink layout. Run the v2 migration first."
+            return "Claude Desktop still uses the setup of an earlier version. Finish setting up the app first."
         case .targetDesktopMissing(let url):
             return "The target Desktop profile is missing at \(url.path)."
         case .targetDesktopIsSymlink(let url):
@@ -160,20 +164,22 @@ public enum ProfileLayoutError: LocalizedError, Equatable {
             return
                 "The active and target Desktop directories are on different volumes; atomic switching is unavailable."
         case .desktopStillRunning:
-            return "Claude Desktop did not quit. No profile files were changed."
+            return "Claude Desktop did not close. Close it yourself and try again. Nothing was changed."
         case .legacyCLIStillRunning:
             return
-                "Close all existing Claude Code sessions before the one-time v2 migration. No profile files were changed."
+                "Close all Claude Code sessions and try again. Nothing was changed."
         case .pendingRecovery(let message):
-            return "A previous profile operation needs recovery: \(message)"
+            return "An earlier change was interrupted. Open Diagnose & Repair to finish it. (\(message))"
+        case .undone(let message):
+            return "The change could not be completed, so everything was put back. \(message)"
         case .unsupportedFilesystem(let message):
             return message
         case .invalidLegacyLayout(let message):
-            return "The legacy profile layout is inconsistent: \(message)"
+            return "Claude’s folders are not as setup expects: \(message)"
         case .backupFailed(let message):
-            return "Could not create the required pre-v2 backup: \(message)"
+            return "The backup could not be made, so nothing was changed. \(message)"
         case .restoreFailed(let message):
-            return "Could not restore the pre-v2 backup: \(message)"
+            return "The backup could not be restored. \(message)"
         case .ioFailure(let message):
             return message
         }
@@ -194,9 +200,17 @@ public protocol ProfileLayoutServicing: Sendable {
     func moveBackupToTrash(_ backup: MigrationBackup) throws
     func restorePreV2Backup(_ backup: MigrationBackup, currentActiveID: UUID?) throws -> UUID
     func migrateLegacyLayout(active: Profile, profiles: [Profile]) throws
+    /// Throws when `adoptCurrentLayout` can't work, before anything is changed.
+    func checkAdoptable() throws
     func adoptCurrentLayout(active: Profile) throws
     func restoreDefaultLayout(active: Profile) throws
     func reassignLocalProfileData(from old: Profile, to replacement: Profile, active: Bool) throws
+    /// True while an interrupted operation is waiting to be finished.
+    func hasPendingOperation() -> Bool
+    /// The profile that Claude Desktop's real folder is marked as belonging to.
+    func desktopOwner() -> UUID?
+    /// Make Claude Desktop's current folder belong to `profile`.
+    func claimDesktop(for profile: Profile) throws
 }
 
 /// Owns the v2 on-disk invariant:
@@ -577,20 +591,41 @@ public struct ProfileLayoutService: ProfileLayoutServicing, @unchecked Sendable 
         if itemExists(backupProfilesFile) {
             let decoded = try JSONDecoder.iso.decode(
                 ProfilesFile.self, from: Data(contentsOf: backupProfilesFile))
+            var profiles = decoded.profiles
+            let recordedActive = profiles.first { $0.id == decoded.activeProfileID }
+            // Made while profiles were off or not set up yet: the data was in
+            // Claude's standard folders.
+            let active =
+                recordedActive ?? profiles.first { $0.id == decoded.disabledProfileID }
+                ?? Profile(name: "Restored default")
+            if !profiles.contains(where: { $0.id == active.id }) { profiles.append(active) }
             restoredFile = ProfilesFile(
-                profiles: decoded.profiles,
-                activeProfileID: decoded.activeProfileID,
+                profiles: profiles,
+                activeProfileID: active.id,
                 disabledProfileID: nil,
                 schemaVersion: 2,
                 tombstones: decoded.tombstones,
                 tombstoneRevisions: decoded.tombstoneRevisions)
-            guard let activeID = restoredFile.activeProfileID,
-                let activeProfile = restoredFile.profiles.first(where: { $0.id == activeID })
-            else {
-                throw ProfileLayoutError.restoreFailed("backup metadata has no valid active profile")
-            }
             try cloneDirectory(backup.directory.appendingPathComponent("profiles"), to: stageProfiles)
-            for profile in restoredFile.profiles {
+            if recordedActive == nil {
+                let folder = stageProfiles.appendingPathComponent(active.id.uuidString, isDirectory: true)
+                if itemExists(folder) { try fm.removeItem(at: folder) }
+                try ensureDirectory(folder, permissions: 0o700)
+                for (name, copy) in [
+                    ("canonical-cli", storeCLI(in: stageProfiles, profile: active)),
+                    ("canonical-desktop", storeDesktop(in: stageProfiles, profile: active)),
+                ] {
+                    let source = backup.directory.appendingPathComponent(name, isDirectory: true)
+                    if isDirectory(source) {
+                        try cloneDirectory(source, to: copy)
+                    } else {
+                        try ensureDirectory(copy, permissions: 0o700)
+                    }
+                }
+            }
+            // A profile without a folder came from iCloud and was never set up here.
+            for profile in profiles
+            where itemExists(stageProfiles.appendingPathComponent(profile.id.uuidString)) {
                 try ensureDirectory(storeCLI(in: stageProfiles, profile: profile), permissions: 0o700)
                 let desktop = storeDesktop(in: stageProfiles, profile: profile)
                 guard isDirectory(desktop), !isSymlink(desktop) else {
@@ -599,7 +634,7 @@ public struct ProfileLayoutService: ProfileLayoutServicing, @unchecked Sendable 
                 try writeMarker(profile.id, at: desktop)
             }
             try fm.moveItem(
-                at: storeDesktop(in: stageProfiles, profile: activeProfile),
+                at: storeDesktop(in: stageProfiles, profile: active),
                 to: stageDesktop)
         } else {
             let desktopBackup = backup.directory.appendingPathComponent("canonical-desktop")
@@ -695,31 +730,38 @@ public struct ProfileLayoutService: ProfileLayoutServicing, @unchecked Sendable 
         }
     }
 
-    public func adoptCurrentLayout(active: Profile) throws {
-        guard !isSymlink(canonicalDesktop), !isSymlink(canonicalCLI) else {
-            throw ProfileLayoutError.invalidLegacyLayout("unexpected symlink while adopting the default layout")
+    public func checkAdoptable() throws {
+        for folder in [canonicalDesktop, canonicalCLI] where itemExists(folder) {
+            guard !isSymlink(folder) else {
+                throw ProfileLayoutError.invalidLegacyLayout(
+                    "\(folder.tildePath) is a link to another folder. Replace it with a real folder, then try again.")
+            }
+            guard isDirectory(folder) else {
+                throw ProfileLayoutError.invalidLegacyLayout("\(folder.tildePath) is not a folder.")
+            }
         }
+    }
+
+    public func adoptCurrentLayout(active: Profile) throws {
+        // Refuse before the journal is written: nothing has to be recovered.
+        try checkAdoptable()
+        let cliDestination = store.cliDirectory(active)
+        if itemExists(cliDestination) {
+            // A session left open while profiles were off recreates this
+            // folder. ~/.claude is what the user has used since; keep both.
+            let kept = backupsDirectory.appendingPathComponent("setup-\(UUID().uuidString)", isDirectory: true)
+            try ensureDirectory(kept, permissions: 0o700)
+            try fm.moveItem(at: cliDestination, to: kept.appendingPathComponent("cli", isDirectory: true))
+        }
+
         try writeJournal(
             OperationJournal(
                 kind: .v1Migration,
                 previousProfileID: active.id,
                 targetProfileID: active.id))
-        if !itemExists(canonicalDesktop) {
-            try ensureDirectory(canonicalDesktop, permissions: 0o700)
-        }
-        guard isDirectory(canonicalDesktop) else {
-            throw ProfileLayoutError.invalidLegacyLayout("the Desktop path is not a directory")
-        }
-
-        let cliDestination = store.cliDirectory(active)
-        guard !itemExists(cliDestination) else {
-            throw ProfileLayoutError.invalidLegacyLayout("the default profile CLI destination already exists")
-        }
+        try ensureDirectory(canonicalDesktop, permissions: 0o700)
         try ensureDirectory(cliDestination.deletingLastPathComponent(), permissions: 0o700)
         if itemExists(canonicalCLI) {
-            guard isDirectory(canonicalCLI) else {
-                throw ProfileLayoutError.invalidLegacyLayout("the CLI path is not a directory")
-            }
             try fm.moveItem(at: canonicalCLI, to: cliDestination)
         } else {
             try ensureDirectory(cliDestination, permissions: 0o700)
@@ -809,6 +851,39 @@ public struct ProfileLayoutService: ProfileLayoutServicing, @unchecked Sendable 
             try fm.moveItem(at: newRoot, to: oldRoot)
             throw error
         }
+    }
+
+    public func hasPendingOperation() -> Bool { itemExists(journalURL) }
+
+    public func desktopOwner() -> UUID? {
+        isSymlink(canonicalDesktop) ? nil : marker(at: canonicalDesktop)
+    }
+
+    /// Claude Desktop's folder can lose its marker when the user resets or
+    /// reinstalls Claude. Nothing is deleted: stored data that would be in the
+    /// way is moved to `repairs/`, or back into place when the folder is gone.
+    public func claimDesktop(for profile: Profile) throws {
+        guard !hasPendingOperation() else {
+            throw ProfileLayoutError.pendingRecovery("finish the interrupted operation first")
+        }
+        guard !isSymlink(canonicalDesktop) else { throw ProfileLayoutError.canonicalDesktopIsSymlink }
+        try ensureDirectory(store.cliDirectory(profile), permissions: 0o700)
+        let stored = store.desktopDirectory(profile)
+        if itemExists(stored) {
+            if itemExists(canonicalDesktop) {
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.dateFormat = "yyyyMMdd-HHmmss"
+                let kept = store.supportDirectory.appendingPathComponent(
+                    "repairs/\(formatter.string(from: .now))-\(UUID().uuidString.prefix(4))/\(profile.id.uuidString)",
+                    isDirectory: true)
+                try ensureDirectory(kept, permissions: 0o700)
+                try fm.moveItem(at: stored, to: kept.appendingPathComponent("desktop", isDirectory: true))
+            } else {
+                try fm.moveItem(at: stored, to: canonicalDesktop)
+            }
+        }
+        try writeMarker(profile.id, at: canonicalDesktop)
     }
 
     // MARK: - Filesystem primitives
@@ -1097,7 +1172,7 @@ public struct ProfileLayoutService: ProfileLayoutServicing, @unchecked Sendable 
         let format = values.volumeLocalizedFormatDescription?.lowercased() ?? "unknown"
         guard format.contains("apfs") else {
             throw ProfileLayoutError.unsupportedFilesystem(
-                "Pre-v2 backup requires APFS copy-on-write cloning; found \(format).")
+                "The disk must use the APFS format; this one uses \(format).")
         }
         guard values.volumeIsReadOnly != true else {
             throw ProfileLayoutError.unsupportedFilesystem("The profile volume is read-only.")
@@ -1107,7 +1182,7 @@ public struct ProfileLayoutService: ProfileLayoutServicing, @unchecked Sendable 
             available < minimumFreeBytes
         {
             throw ProfileLayoutError.backupFailed(
-                "Less than 512 MiB is available for clone metadata and migration journaling.")
+                "Less than 512 MB of disk space is free.")
         }
     }
 

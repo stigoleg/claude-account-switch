@@ -13,7 +13,7 @@ final class ProfileManagerTests: XCTestCase {
         let cleanup: () -> Void
     }
 
-    private func makeHarness() throws -> Harness {
+    private func makeHarness(fileManager: FileManager = .default) throws -> Harness {
         let (tmp, cleanup) = try TestSupport.makeTempDirectory()
         let store = ProfileStore(supportRoot: tmp.appendingPathComponent("support", isDirectory: true))
         store.load()
@@ -26,7 +26,9 @@ final class ProfileManagerTests: XCTestCase {
             store: store,
             claudeApp: app,
             cliCanonicalPath: cli,
-            desktopCanonicalPath: desktop)
+            desktopCanonicalPath: desktop,
+            layout: ProfileLayoutService(
+                store: store, canonicalDesktop: desktop, canonicalCLI: cli, fm: fileManager))
         return Harness(manager: manager, store: store, claudeApp: app, cleanup: cleanup)
     }
 
@@ -253,13 +255,13 @@ final class ProfileManagerTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: config.path))
     }
 
-    func testCopyConfigRefusesSameProfile() throws {
+    func testCopyConfigRefusesSameProfile() async throws {
         let h = try makeHarness()
         defer { h.cleanup() }
         _ = try migrateFresh(h)
         let profile = try h.manager.createProfile(name: "only")
-        XCTAssertThrowsError(
-            try h.manager.copyConfigPlan(from: profile, to: profile, categories: [.cliSettings], mode: .merge))
+        await assertThrowsErrorAsync(
+            try await h.manager.copyConfigPlan(from: profile, to: profile, categories: [.cliSettings], mode: .merge))
     }
 
     func testCopyPlanNeverQuitsAndExecutionQuitsOnlyForActiveDesktop() async throws {
@@ -273,7 +275,7 @@ final class ProfileManagerTests: XCTestCase {
             atomically: true, encoding: .utf8)
 
         h.claudeApp.isClaudeRunning = true
-        var plan = try h.manager.copyConfigPlan(
+        var plan = try await h.manager.copyConfigPlan(
             from: source, to: target, categories: [.desktopMCPAndConfig], mode: .merge)
         XCTAssertEqual(h.claudeApp.quitCalls, 0)
         _ = try await h.manager.performConfigCopy(plan, resolutions: [:], from: source, to: target)
@@ -285,7 +287,7 @@ final class ProfileManagerTests: XCTestCase {
             to: h.store.desktopDirectory(source).appendingPathComponent("claude_desktop_config.json"),
             atomically: true, encoding: .utf8)
         h.claudeApp.isClaudeRunning = true
-        plan = try h.manager.copyConfigPlan(
+        plan = try await h.manager.copyConfigPlan(
             from: source, to: target, categories: [.desktopMCPAndConfig], mode: .merge)
         _ = try await h.manager.performConfigCopy(plan, resolutions: [:], from: source, to: target)
         XCTAssertEqual(h.claudeApp.quitCalls, 1)
@@ -300,7 +302,7 @@ final class ProfileManagerTests: XCTestCase {
         try "{}".write(
             to: h.store.cliDirectory(source).appendingPathComponent("settings.json"),
             atomically: true, encoding: .utf8)
-        let plan = try h.manager.copyConfigPlan(
+        let plan = try await h.manager.copyConfigPlan(
             from: source, to: target, categories: [.cliSettings], mode: .merge)
         _ = try await h.manager.performConfigCopy(plan, resolutions: [:], from: source, to: target)
         let log = try String(contentsOf: h.store.logFileURL, encoding: .utf8)
@@ -339,6 +341,318 @@ final class ProfileManagerTests: XCTestCase {
         XCTAssertEqual(
             (h.manager.layout as? ProfileLayoutService)?.marker(at: h.manager.desktopCanonicalPath),
             replacement.id)
+    }
+
+    // MARK: - Failed switches
+
+    /// Fails the next move of a Desktop folder, as a full disk or a locked file would.
+    private final class FailingMoves: FileManager {
+        var failNext = false
+        override func moveItem(at source: URL, to destination: URL) throws {
+            if failNext, destination.lastPathComponent == "desktop" {
+                failNext = false
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            try super.moveItem(at: source, to: destination)
+        }
+    }
+
+    func testSwitchThatStopsAfterTheSwapIsFinishedAtOnce() async throws {
+        let files = FailingMoves()
+        let h = try makeHarness(fileManager: files)
+        defer { h.cleanup() }
+        try migrateFresh(h)
+        let work = try h.manager.createProfile(name: "Work")
+
+        files.failNext = true
+        let result = try await h.manager.switchTo(work, relaunchDesktop: false)
+
+        XCTAssertTrue(result.switched)
+        XCTAssertEqual(h.store.activeProfileID, work.id)
+        XCTAssertEqual(h.manager.layoutHealth, .healthy)
+    }
+
+    func testSwitchThatNeverStartsIsUndoneAndDesktopReopened() async throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        let first = try migrateFresh(h)
+        let work = try h.manager.createProfile(name: "Work")
+        let folder = h.store.profileDirectory(work).path
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder)
+        defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder) }
+        h.claudeApp.isClaudeRunning = true
+
+        do {
+            _ = try await h.manager.switchTo(work, relaunchDesktop: true)
+            XCTFail("expected the switch to fail")
+        } catch ProfileLayoutError.undone {}
+
+        XCTAssertEqual(h.store.activeProfileID, first.id)
+        XCTAssertEqual(h.manager.layoutHealth, .healthy, "the app must not stay locked until the next launch")
+        XCTAssertEqual(h.claudeApp.launchCalls, 1, "Claude Desktop was open before, so open it again")
+    }
+
+    // MARK: - States that used to be dead ends
+
+    func testResetClaudeFolderCanBeUsedAgain() async throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        let active = try migrateFresh(h)
+        let work = try h.manager.createProfile(name: "Work")
+        // The user reinstalls Claude: a new folder without our marker.
+        try fm.removeItem(at: h.manager.desktopCanonicalPath)
+        try write("new", to: h.manager.desktopCanonicalPath.appendingPathComponent("config.json"))
+        XCTAssertNotEqual(h.manager.layoutHealth, .healthy)
+        XCTAssertEqual(h.manager.desktopRepair(), .claim(active))
+
+        try h.manager.repairDesktop()
+
+        XCTAssertEqual(h.manager.layoutHealth, .healthy)
+        XCTAssertEqual(
+            try String(contentsOf: h.manager.desktopCanonicalPath.appendingPathComponent("config.json")), "new")
+        _ = try await h.manager.switchTo(work, relaunchDesktop: false)
+        _ = try await h.manager.switchTo(active, relaunchDesktop: false)
+        XCTAssertEqual(h.store.activeProfileID, active.id)
+    }
+
+    func testClaimKeepsStoredDataThatIsInTheWay() throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        let active = try migrateFresh(h)
+        try fm.removeItem(at: h.manager.desktopCanonicalPath)
+        try write("new", to: h.manager.desktopCanonicalPath.appendingPathComponent("config.json"))
+        try write("old", to: h.store.desktopDirectory(active).appendingPathComponent("config.json"))
+
+        try h.manager.repairDesktop()
+
+        XCTAssertEqual(h.manager.layoutHealth, .healthy)
+        let repairs = h.store.supportDirectory.appendingPathComponent("repairs")
+        let kept = try XCTUnwrap(fm.subpathsOfDirectory(atPath: repairs.path).first { $0.hasSuffix("config.json") })
+        XCTAssertEqual(try String(contentsOf: repairs.appendingPathComponent(kept)), "old")
+    }
+
+    func testFolderOfAnotherProfileMakesThatProfileActive() throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        let first = try migrateFresh(h)
+        let work = try h.manager.createProfile(name: "Work")
+        try h.store.setActiveThrowing(work)
+        XCTAssertEqual(h.manager.desktopRepair(), .activate(first))
+        try h.manager.repairDesktop()
+        XCTAssertEqual(h.store.activeProfileID, first.id)
+        XCTAssertEqual(h.manager.layoutHealth, .healthy)
+    }
+
+    func testTurnedOffIsItsOwnStateAndCanBeTurnedOnAgain() async throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        let active = try migrateFresh(h)
+        try await h.manager.disableAndRestore(targetProfile: active)
+        XCTAssertEqual(h.manager.layoutHealth, .turnedOff)
+        XCTAssertEqual(h.manager.migrationState(), .notNeeded, "don't nag about something the user turned off")
+
+        // A session that was left open writes to the old profile folder.
+        try write("stray", to: h.store.cliDirectory(active).appendingPathComponent("history.jsonl"))
+        try await h.manager.runFirstRunMigrationAsync()
+
+        XCTAssertEqual(h.manager.layoutHealth, .healthy)
+        XCTAssertEqual(
+            try String(contentsOf: h.store.cliDirectory(active).appendingPathComponent("settings.json")), "cli")
+        let backups = h.store.supportDirectory.appendingPathComponent("Backups")
+        XCTAssertTrue(
+            try fm.subpathsOfDirectory(atPath: backups.path).contains {
+                $0.hasPrefix("setup-") && $0.hasSuffix("cli/history.jsonl")
+            })
+    }
+
+    func testProfilesSyncedBeforeSetupStillLeadToSetup() async throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        try h.store.upsertThrowing(Profile(name: "default"))
+        try write("cli", to: h.manager.cliCanonicalPath.appendingPathComponent("settings.json"))
+        XCTAssertEqual(h.manager.layoutHealth, .migrationRequired)
+
+        try await h.manager.runFirstRunMigrationAsync()
+
+        XCTAssertEqual(h.manager.layoutHealth, .healthy)
+        XCTAssertEqual(h.store.activeProfile?.name, "default 2")
+        XCTAssertEqual(h.store.profiles.count, 2)
+    }
+
+    // MARK: - Damaged list of profiles
+
+    func testDamagedProfileListIsRestoredWithTheProfileThatIsReallyActive() async throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        try migrateFresh(h)
+        let work = try h.manager.createProfile(name: "Work")
+        _ = try await h.manager.switchTo(work, relaunchDesktop: false)
+        try "damaged".write(to: h.store.profilesFileURL, atomically: true, encoding: .utf8)
+        h.store.load()
+        XCTAssertNotEqual(h.store.activeProfileID, work.id, "the previous snapshot is from before the switch")
+
+        try h.manager.repairProfileList()
+
+        XCTAssertFalse(h.store.requiresMetadataRecovery)
+        XCTAssertEqual(h.store.activeProfileID, work.id)
+        XCTAssertEqual(h.manager.layoutHealth, .healthy)
+        let files = try fm.contentsOfDirectory(atPath: h.store.supportDirectory.path)
+        XCTAssertTrue(files.contains { $0.hasPrefix("profiles.json.damaged-") }, "keep the damaged file")
+    }
+
+    func testProfileListIsRebuiltFromTheFolders() throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        let active = try migrateFresh(h)
+        let work = try h.manager.createProfile(name: "Work")
+        try fm.removeItem(at: h.store.profilesFileURL)
+        try? fm.removeItem(at: h.store.previousProfilesFileURL)
+        h.store.load()
+        XCTAssertEqual(h.store.metadataProblem, .damaged(hasPrevious: false))
+
+        try h.manager.repairProfileList()
+
+        XCTAssertEqual(Set(h.store.profiles.map(\.id)), [active.id, work.id])
+        XCTAssertEqual(Set(h.store.profiles.map(\.name)), ["Recovered profile", "Recovered profile 2"])
+        XCTAssertEqual(h.manager.layoutHealth, .healthy)
+    }
+
+    // MARK: - Terminal data at setup
+
+    func testSetupCarriesOverMCPServersAndPluginPaths() async throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        let home = h.manager.cliCanonicalPath.deletingLastPathComponent()
+        try write(#"{"mcpServers":{"github":{}}}"#, to: home.appendingPathComponent(".claude.json"))
+        let plugins = h.manager.cliCanonicalPath.appendingPathComponent("plugins")
+        try write("x", to: plugins.appendingPathComponent("cache/market/tool/1.0/plugin.json"))
+        let path = { (root: URL) in root.appendingPathComponent("cache/market/tool/1.0").path }
+        try write(
+            #"{"version":2,"plugins":{"tool@market":[{"installPath":"\#(path(plugins))"}]}}"#,
+            to: plugins.appendingPathComponent("installed_plugins.json"))
+
+        let active = try migrateFresh(h)
+
+        let cli = h.store.cliDirectory(active)
+        XCTAssertEqual(
+            try String(contentsOf: cli.appendingPathComponent(".claude.json")), #"{"mcpServers":{"github":{}}}"#)
+        XCTAssertTrue(fm.fileExists(atPath: home.appendingPathComponent(".claude.json").path), "leave the original")
+        let moved = cli.appendingPathComponent("plugins")
+        XCTAssertEqual(
+            try String(contentsOf: moved.appendingPathComponent("installed_plugins.json")),
+            #"{"version":2,"plugins":{"tool@market":[{"installPath":"\#(path(moved))"}]}}"#)
+
+        try await h.manager.disableAndRestore(targetProfile: active)
+        XCTAssertTrue(
+            try String(contentsOf: plugins.appendingPathComponent("installed_plugins.json")).contains(path(plugins)))
+    }
+
+    /// Without a profile, Claude Code reads `~/.claude.json`.
+    func testTerminalDataFollowsWhenTurnedOffAndOnAgain() async throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        let home = h.manager.cliCanonicalPath.deletingLastPathComponent()
+        let standard = home.appendingPathComponent(".claude.json")
+        try write("before setup", to: standard)
+        let active = try migrateFresh(h)
+        let own = h.store.cliDirectory(active).appendingPathComponent(".claude.json")
+        try write("changed in the profile", to: own)
+
+        try await h.manager.disableAndRestore(targetProfile: active)
+        XCTAssertEqual(try String(contentsOf: standard), "changed in the profile")
+        let backups = try fm.contentsOfDirectory(atPath: home.path).filter { $0.hasPrefix(".claude.json.backup-") }
+        XCTAssertEqual(try backups.map { try String(contentsOf: home.appendingPathComponent($0)) }, ["before setup"])
+
+        try write("changed while off", to: standard)
+        try await h.manager.runFirstRunMigrationAsync()
+        XCTAssertEqual(try String(contentsOf: own), "changed while off")
+        XCTAssertTrue(fm.fileExists(atPath: standard.path))
+    }
+
+    /// Version 2.0.0 left the profile's file behind in `~/.claude`.
+    func testTurningOnUsesTheTerminalDataThatWasUsedLast() async throws {
+        for standardIsNewer in [true, false] {
+            let h = try makeHarness()
+            defer { h.cleanup() }
+            let active = try migrateFresh(h)
+            try await h.manager.disableAndRestore(targetProfile: active)
+            let left = h.manager.cliCanonicalPath.appendingPathComponent(".claude.json")
+            let standard = h.manager.cliCanonicalPath.deletingLastPathComponent()
+                .appendingPathComponent(".claude.json")
+            try write("profile", to: left)
+            try write("standard", to: standard)
+            try fm.setAttributes(
+                [.modificationDate: Date(timeIntervalSinceNow: standardIsNewer ? 60 : -60)],
+                ofItemAtPath: standard.path)
+
+            try await h.manager.runFirstRunMigrationAsync()
+
+            let cli = h.store.cliDirectory(active)
+            XCTAssertEqual(
+                try String(contentsOf: cli.appendingPathComponent(".claude.json")),
+                standardIsNewer ? "standard" : "profile")
+            let backups = try fm.contentsOfDirectory(atPath: cli.path).filter { $0.hasPrefix(".claude.json.backup-") }
+            XCTAssertEqual(backups.count, standardIsNewer ? 1 : 0, "keep what is replaced")
+        }
+    }
+
+    // MARK: - Setup that can't run, and its backup
+
+    func testSetupThatCannotRunLeavesNothingBehind() async throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        let dotfiles = h.manager.cliCanonicalPath.deletingLastPathComponent().appendingPathComponent("dotfiles")
+        try write("cli", to: dotfiles.appendingPathComponent("settings.json"))
+        try fm.createSymbolicLink(at: h.manager.cliCanonicalPath, withDestinationURL: dotfiles)
+        try write("desktop", to: h.manager.desktopCanonicalPath.appendingPathComponent("config.json"))
+
+        for _ in 1...2 { await assertThrowsErrorAsync(try await h.manager.runFirstRunMigrationAsync()) }
+
+        XCTAssertTrue(h.store.profiles.isEmpty)
+        XCTAssertTrue(h.manager.layout.availableBackups().isEmpty)
+        XCTAssertEqual(try String(contentsOf: dotfiles.appendingPathComponent("settings.json")), "cli")
+    }
+
+    func testBackupMadeWhileTurnedOffCanBeRestored() async throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        let active = try migrateFresh(h)
+        let work = try h.manager.createProfile(name: "Work")
+        try await h.manager.disableAndRestore(targetProfile: active)
+        try write("while off", to: h.manager.cliCanonicalPath.appendingPathComponent("settings.json"))
+        for backup in h.manager.layout.availableBackups() { try fm.removeItem(at: backup.directory) }
+        try await h.manager.runFirstRunMigrationAsync()
+        try write("later", to: h.store.cliDirectory(active).appendingPathComponent("settings.json"))
+
+        let backup = try XCTUnwrap(h.manager.layout.availableBackups().first)
+        try await h.manager.restorePreV2Backup(backup)
+
+        XCTAssertEqual(h.store.activeProfileID, active.id)
+        XCTAssertEqual(h.manager.layoutHealth, .healthy)
+        XCTAssertEqual(
+            try String(contentsOf: h.store.cliDirectory(active).appendingPathComponent("settings.json")), "while off")
+        XCTAssertEqual(
+            try String(contentsOf: h.manager.desktopCanonicalPath.appendingPathComponent("config.json")), "desktop")
+        XCTAssertEqual(h.manager.layout.localState(for: work, activeProfileID: active.id), .ready)
+    }
+
+    func testBackupMadeBeforeSetupWithSyncedProfilesCanBeRestored() async throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        let synced = Profile(name: "From another Mac")
+        try h.store.upsertThrowing(synced)
+        try migrateFresh(h)
+
+        let backup = try XCTUnwrap(h.manager.layout.availableBackups().first)
+        try await h.manager.restorePreV2Backup(backup)
+
+        XCTAssertEqual(h.manager.layoutHealth, .healthy)
+        XCTAssertEqual(h.store.profiles.count, 2)
+        let active = try XCTUnwrap(h.store.activeProfile)
+        XCTAssertNotEqual(active.id, synced.id)
+        XCTAssertEqual(
+            try String(contentsOf: h.store.cliDirectory(active).appendingPathComponent("settings.json")), "cli")
+        XCTAssertEqual(h.manager.layout.localState(for: synced, activeProfileID: active.id), .setupRequired)
     }
 }
 

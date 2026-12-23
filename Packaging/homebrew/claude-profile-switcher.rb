@@ -14,6 +14,7 @@ cask "claude-profile-switcher" do
   desc "Menu-bar app for switching between multiple Claude accounts (Desktop + CLI)"
   homepage "https://github.com/stigoleg/claude-account-switch"
 
+  auto_updates true
   depends_on macos: :sonoma
 
   app "Claude Profile Switcher.app"
@@ -21,6 +22,6 @@ cask "claude-profile-switcher" do
   caveats <<~EOS
     Version 2 migrates legacy profiles only after creating a verified APFS
     copy-on-write backup. Profile data is intentionally retained when the cask
-    is uninstalled; use the app's Disable & Restore action first.
+    is uninstalled; use Settings → General → Turn Off in the app first.
   EOS
 end

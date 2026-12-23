@@ -16,6 +16,7 @@ public struct CopyConfigSheet: View {
 
     @State private var step: Step = .configure
     @State private var source: Profile?
+    @State private var available: Set<CopyCategory> = []
     @State private var categories: Set<CopyCategory> = []
     @State private var mode: CopyMode = .merge
     @State private var resolutions: [CopyItem.ID: ConflictResolution] = [:]
@@ -33,90 +34,77 @@ public struct CopyConfigSheet: View {
         vm.store.profiles.filter { $0.id != target.id }
     }
 
-    private var availability: Set<CopyCategory> {
-        guard let source else { return [] }
-        return vm.manager.copyConfigAvailability(source: source)
-    }
-
     public var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        Group {
             switch step {
             case .configure: configureStep
             case .review(let plan): reviewStep(plan)
             case .done(let summary): doneStep(summary)
             }
         }
-        .padding(20)
-        .frame(width: 540)
+        .interactiveDismissDisabled(isWorking)
+        .onAppear {
+            source =
+                sourceCandidates.first { $0.id == vm.store.activeProfileID }
+                ?? (sourceCandidates.count == 1 ? sourceCandidates[0] : nil)
+        }
     }
 
     // MARK: - Step 1: configure
 
-    @ViewBuilder
     private var configureStep: some View {
-        Text("Copy configuration into “\(target.name)”").font(.title2).bold()
-        Text(
-            "Pick the profile to copy from and what to bring over. Claude login state is never copied; settings and MCP entries can contain their own API keys."
-        )
-        .foregroundStyle(.secondary)
-
-        Picker("From profile", selection: $source) {
-            Text("Choose…").tag(Profile?.none)
-            ForEach(sourceCandidates) { profile in
-                Text(profile.name).tag(Profile?.some(profile))
+        SheetLayout(
+            "Copy Settings to “\(target.name)”", message: "Sign-ins and history are never copied.", width: 520
+        ) {
+            Picker("Copy from", selection: $source) {
+                Text("Choose a Profile").tag(Profile?.none)
+                ForEach(sourceCandidates) { profile in
+                    Text(profile.name).tag(Profile?.some(profile))
+                }
             }
-        }
-        .onChange(of: source) { _, _ in
-            // Sensible defaults: everything available except settings.json
-            // (permissions/hooks are the most surprising silent overwrite).
-            categories = availability.subtracting([.cliSettings])
-        }
+            .onChange(of: source) { _, _ in
+                // Everything there is, except settings.json: permissions and hooks
+                // are the most surprising things to change unnoticed.
+                available = source.map { vm.manager.copyConfigAvailability(source: $0) } ?? []
+                categories = available.subtracting([.cliSettings])
+            }
 
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(CopyCategory.allCases) { category in
-                VStack(alignment: .leading, spacing: 2) {
+            Section {
+                ForEach(CopyCategory.allCases) { category in
                     Toggle(
-                        category.displayName,
                         isOn: Binding(
                             get: { categories.contains(category) },
                             set: { on in
                                 if on { categories.insert(category) } else { categories.remove(category) }
-                            }
-                        )
-                    )
-                    .disabled(source == nil || !availability.contains(category))
-                    Text(category.explanation)
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.leading, 20)
+                            })
+                    ) {
+                        Text(category.displayName)
+                        Text(category.explanation)
+                    }
+                    .toggleStyle(.checkbox)
+                    .disabled(!available.contains(category))
                 }
             }
-        }
 
-        Picker("Mode", selection: $mode) {
-            Text("Merge").tag(CopyMode.merge)
-            Text("Overwrite").tag(CopyMode.overwrite)
-        }
-        .pickerStyle(.segmented)
-        Text(
-            mode == .merge
-                ? "Merge adds what's missing; when both profiles have the same item you choose per item which wins."
-                : "Overwrite replaces the selected categories in “\(target.name)”. Replaced items are moved to the Trash and can be restored."
-        )
-        .font(.caption)
-        .foregroundStyle(.secondary)
-        .fixedSize(horizontal: false, vertical: true)
-
-        if let errorMessage {
-            errorRow(errorMessage)
-        }
-
-        HStack {
+            Section {
+                Picker("How to copy", selection: $mode) {
+                    Text("Add what is missing").tag(CopyMode.merge)
+                    Text("Replace everything").tag(CopyMode.overwrite)
+                }
+            } footer: {
+                footnote(
+                    mode == .merge
+                        ? "If both profiles have the same item, you choose which one to use."
+                        : "What you select is replaced in “\(target.name)”. The old items are moved to the Trash.")
+            }
+            if let errorMessage { ProblemLabel(errorMessage) }
+        } buttons: {
+            if isWorking { ProgressLabel("Comparing the profiles…") }
             Spacer()
-            Button("Cancel") { onDone() }
+            Button("Cancel", role: .cancel) { onDone() }
+                .keyboardShortcut(.cancelAction)
             Button("Continue") { runPlan() }
-                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
                 .disabled(source == nil || categories.isEmpty || isWorking)
         }
     }
@@ -125,145 +113,125 @@ public struct CopyConfigSheet: View {
         guard let source else { return }
         errorMessage = nil
         isWorking = true
-        defer { isWorking = false }
-        do {
-            let plan = try vm.planConfigCopy(
-                from: source, to: target, categories: categories, mode: mode)
-            // Default every conflict to "use source" — the user is copying
-            // FROM that profile because it's the configured one.
-            resolutions = Dictionary(
-                uniqueKeysWithValues: plan.allConflicts.map { ($0.id, ConflictResolution.useSource) })
-            secretWarningAccepted = false
-            step = .review(plan)
-        } catch {
-            errorMessage = error.localizedDescription
+        Task {
+            defer { isWorking = false }
+            do {
+                let plan = try await vm.planConfigCopy(
+                    from: source, to: target, categories: categories, mode: mode)
+                // Nothing in the target changes unless the user asks for it.
+                resolutions = Dictionary(
+                    uniqueKeysWithValues: plan.allConflicts.map { ($0.id, ConflictResolution.keepTarget) })
+                secretWarningAccepted = false
+                step = .review(plan)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
     // MARK: - Step 2: review
 
-    @ViewBuilder
     private func reviewStep(_ plan: CopyPlan) -> some View {
-        Text("Review copy into “\(target.name)”").font(.title2).bold()
-
-        VStack(alignment: .leading, spacing: 4) {
-            ForEach(plan.categories, id: \.category) { categoryPlan in
-                HStack(spacing: 6) {
-                    Text(categoryPlan.category.displayName).fontWeight(.medium)
-                    Spacer()
-                    Text(summaryLine(categoryPlan, mode: plan.mode))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+        SheetLayout("Review the Copy to “\(target.name)”", width: 520) {
+            Section {
+                ForEach(plan.categories, id: \.category) { categoryPlan in
+                    LabeledContent(
+                        categoryPlan.category.displayName, value: summaryLine(categoryPlan, mode: plan.mode))
+                }
+                if plan.isEmpty {
+                    StatusLabel(
+                        "Nothing to copy. The profiles already have the same.", symbol: "checkmark.circle.fill",
+                        color: .green)
                 }
             }
-        }
 
-        if plan.mode == .merge, !plan.allConflicts.isEmpty {
-            Divider()
-            HStack {
-                Text("\(plan.allConflicts.count) conflict(s) — choose which side wins:")
-                    .font(.callout).fontWeight(.medium)
-                Spacer()
-                Button("Use source for all") {
-                    for conflict in plan.allConflicts { resolutions[conflict.id] = .useSource }
-                }
-                .controlSize(.small)
-                Button("Use target for all") {
-                    for conflict in plan.allConflicts { resolutions[conflict.id] = .keepTarget }
-                }
-                .controlSize(.small)
-            }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(plan.allConflicts) { conflict in
-                        conflictRow(conflict)
+            if plan.mode == .merge, !plan.allConflicts.isEmpty {
+                Section {
+                    // The form itself doesn't scroll, so a long list has to.
+                    if plan.allConflicts.count > 4 {
+                        ScrollView { conflicts(plan) }.frame(height: 240)
+                    } else {
+                        conflicts(plan)
+                    }
+                } header: {
+                    HStack {
+                        Text("Different in Each Profile")
+                        Spacer()
+                        Menu("Use for All") {
+                            Button("“\(target.name)” (No Change)") { resolveAll(plan, .keepTarget) }
+                            Button("“\(source?.name ?? "")”") { resolveAll(plan, .useSource) }
+                        }
+                        .fixedSize()
+                        .controlSize(.small)
                     }
                 }
             }
-            .frame(maxHeight: 220)
-        }
 
-        if plan.isEmpty {
-            Label("Nothing to copy — everything selected is already identical.", systemImage: "checkmark.circle")
-                .foregroundStyle(.secondary)
-        }
-
-        if shouldWarnDesktopQuit(plan) {
-            Label(
-                "Claude Desktop will be quit before copying — unsaved work in the active conversation may be lost.",
-                systemImage: "exclamationmark.triangle"
-            )
-            .font(.caption)
-            .foregroundStyle(.orange)
-        }
-
-        if plan.containsPotentialSecrets {
-            VStack(alignment: .leading, spacing: 6) {
-                Label(
-                    "The selected settings contain fields such as env, headers, token, key, secret, or password. Their values will be copied but never shown here or written to logs.",
-                    systemImage: "key.fill"
-                )
-                .font(.caption)
-                .foregroundStyle(.orange)
-                Toggle("I understand that embedded secrets may be copied", isOn: $secretWarningAccepted)
-                    .font(.caption)
+            if shouldWarnDesktopQuit(plan) {
+                StatusLabel(
+                    "Claude Desktop is closed first. A message you have not sent may be lost.",
+                    symbol: "info.circle.fill", color: .accentColor)
             }
-        }
-
-        if let errorMessage {
-            errorRow(errorMessage)
-        }
-
-        HStack {
+            if plan.containsPotentialSecrets {
+                Toggle(isOn: $secretWarningAccepted) {
+                    Text("Copy even if it contains passwords or keys")
+                    Text("MCP servers, for example, often have them in their settings.")
+                }
+                .toggleStyle(.checkbox)
+            }
+            if let errorMessage { ProblemLabel(errorMessage) }
+        } buttons: {
             Button("Back") {
                 errorMessage = nil
                 step = .configure
             }
+            .disabled(isWorking)
+            if isWorking { ProgressLabel("Copying…") }
             Spacer()
-            Button("Cancel") { onDone() }
+            Button("Cancel", role: .cancel) { onDone() }
+                .keyboardShortcut(.cancelAction)
+                .disabled(isWorking)
             Button("Copy") { runExecute(plan) }
-                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
                 .disabled(
                     vm.isSwitching || isWorking || plan.isEmpty
                         || (plan.containsPotentialSecrets && !secretWarningAccepted))
         }
     }
 
-    private func conflictRow(_ conflict: CopyConflict) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(conflict.item.displayName).fontWeight(.medium)
-            HStack(spacing: 12) {
-                Text("Source: \(conflict.sourceDetail)")
-                Text("Target: \(conflict.targetDetail)")
-            }
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-            Picker(
-                "",
-                selection: Binding(
-                    get: { resolutions[conflict.id] ?? .useSource },
-                    set: { resolutions[conflict.id] = $0 }
-                )
-            ) {
-                Text("Use “\(source?.name ?? "source")”").tag(ConflictResolution.useSource)
-                Text("Keep “\(target.name)”").tag(ConflictResolution.keepTarget)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+    private func conflicts(_ plan: CopyPlan) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(plan.allConflicts, content: conflictRow)
         }
-        .padding(8)
-        .background(RoundedRectangle(cornerRadius: 6).fill(.quaternary.opacity(0.4)))
+    }
+
+    private func resolveAll(_ plan: CopyPlan, _ resolution: ConflictResolution) {
+        for conflict in plan.allConflicts { resolutions[conflict.id] = resolution }
+    }
+
+    private func conflictRow(_ conflict: CopyConflict) -> some View {
+        Picker(
+            selection: Binding(
+                get: { resolutions[conflict.id] ?? .keepTarget },
+                set: { resolutions[conflict.id] = $0 })
+        ) {
+            Text("Keep “\(target.name)”").tag(ConflictResolution.keepTarget)
+            Text("Use “\(source?.name ?? "")”").tag(ConflictResolution.useSource)
+        } label: {
+            Text(conflict.item.displayName)
+            Text("“\(target.name)” – \(conflict.targetDetail)\n“\(source?.name ?? "")” – \(conflict.sourceDetail)")
+        }
     }
 
     private func summaryLine(_ categoryPlan: CopyPlan.CategoryPlan, mode: CopyMode) -> String {
         var parts: [String] = []
         if !categoryPlan.additions.isEmpty { parts.append("\(categoryPlan.additions.count) to copy") }
-        if !categoryPlan.conflicts.isEmpty { parts.append("\(categoryPlan.conflicts.count) conflict(s)") }
+        if !categoryPlan.conflicts.isEmpty { parts.append("\(categoryPlan.conflicts.count) different") }
         if mode == .overwrite, !categoryPlan.replacements.isEmpty {
-            parts.append("\(categoryPlan.replacements.count) replaced → Trash")
+            parts.append("\(categoryPlan.replacements.count) to replace")
         }
-        if !categoryPlan.identical.isEmpty { parts.append("\(categoryPlan.identical.count) unchanged") }
-        return parts.isEmpty ? "nothing to do" : parts.joined(separator: ", ")
+        if !categoryPlan.identical.isEmpty { parts.append("\(categoryPlan.identical.count) the same") }
+        return parts.isEmpty ? "nothing to copy" : parts.joined(separator: ", ")
     }
 
     private func shouldWarnDesktopQuit(_ plan: CopyPlan) -> Bool {
@@ -278,53 +246,33 @@ public struct CopyConfigSheet: View {
         isWorking = true
         Task {
             defer { isWorking = false }
-            if let summary = await vm.performConfigCopy(
-                plan: plan, resolutions: resolutions, source: source, target: target)
-            {
-                step = .done(summary)
+            do {
+                step = .done(
+                    try await vm.performConfigCopy(
+                        plan: plan, resolutions: resolutions, source: source, target: target))
+            } catch {
+                errorMessage = error.localizedDescription
             }
         }
     }
 
     // MARK: - Step 3: done
 
-    @ViewBuilder
     private func doneStep(_ summary: CopySummary) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "checkmark.seal.fill")
-                .foregroundStyle(.green)
-                .font(.title2)
-            Text("Copied into “\(target.name)”").font(.title2).bold()
-        }
-        VStack(alignment: .leading, spacing: 4) {
-            summaryCount("Copied", summary.copied.count)
-            summaryCount("Kept from target", summary.keptTarget.count)
-            summaryCount("Already identical", summary.skippedIdentical.count)
-            summaryCount("Moved to Trash", summary.trashed.count)
-        }
-        .font(.callout)
-        HStack {
+        SheetLayout("Copied to “\(target.name)”", width: 400) {
+            count("Copied", summary.copied.count)
+            count("Kept as they were", summary.keptTarget.count)
+            count("Already the same", summary.skippedIdentical.count)
+            count("Moved to the Trash", summary.trashed.count)
+        } buttons: {
             Spacer()
             Button("Done") { onDone() }
-                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
         }
     }
 
     @ViewBuilder
-    private func summaryCount(_ label: String, _ count: Int) -> some View {
-        if count > 0 {
-            HStack {
-                Text(label).foregroundStyle(.secondary)
-                Spacer()
-                Text("\(count)").fontWeight(.medium)
-            }
-        }
-    }
-
-    private func errorRow(_ message: String) -> some View {
-        Label(message, systemImage: "exclamationmark.triangle.fill")
-            .font(.caption)
-            .foregroundStyle(.orange)
-            .fixedSize(horizontal: false, vertical: true)
+    private func count(_ label: String, _ count: Int) -> some View {
+        if count > 0 { LabeledContent(label, value: count.formatted()) }
     }
 }

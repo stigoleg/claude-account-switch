@@ -106,6 +106,20 @@ final class ProfileSyncMergeTests: XCTestCase {
         XCTAssertEqual(result.profiles.first?.name, "undeleted")
     }
 
+    func testEqualRevisionsGiveTheSameAnswerOnBothMacs() {
+        let id = "77777777-7777-7777-7777-777777777777"
+        var one = profile(id: id, name: "one", updatedAt: t(0))
+        var two = profile(id: id, name: "two", updatedAt: t(0))
+        one.revision = ProfileRevision(counter: 3, deviceID: "a")
+        two.revision = one.revision
+        func merge(_ local: Profile, _ remote: Profile) -> [String] {
+            ProfileSyncService.merge(
+                localProfiles: [local], localTombstones: [:], remoteProfiles: [remote], remoteTombstones: [:]
+            ).profiles.map(\.name)
+        }
+        XCTAssertEqual(merge(one, two), merge(two, one), "or they overwrite each other for ever")
+    }
+
     func testLogicalRevisionWinsDespiteClockSkew() {
         let id = UUID(uuidString: "77777777-7777-7777-7777-777777777777")!
         let local = Profile(
@@ -151,29 +165,195 @@ final class ProfileSyncMergeTests: XCTestCase {
 
 @MainActor
 final class ProfileSyncServiceIOTests: XCTestCase {
-    func testRemoteDeletionIsPendingAndNeverRemovesLocalProfileAutomatically() throws {
+    private var fm: FileManager { .default }
+
+    /// One Mac: its own profile list, sharing `cloud` with the others.
+    private struct Mac {
+        let store: ProfileStore
+        let sync: ProfileSyncService
+
+        @MainActor
+        init(_ name: String, in root: URL) {
+            let store = ProfileStore(supportRoot: root.appendingPathComponent(name))
+            store.load()
+            let sync = ProfileSyncService(store: store, cloudDirectory: root.appendingPathComponent("icloud"))
+            store.didPersist = { sync.localDidChange() }
+            self.store = store
+            self.sync = sync
+        }
+
+        @MainActor var names: Set<String> { Set(store.profiles.map(\.name)) }
+    }
+
+    private func cloudFile(_ root: URL) -> URL { root.appendingPathComponent("icloud/profiles.json") }
+
+    private func eventually(
+        _ what: String, timeout: TimeInterval = 15, line: UInt = #line, _ condition: () -> Bool
+    ) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            guard Date() < deadline else { return XCTFail("timed out waiting for: \(what)", line: line) }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    func testRemoteDeletionIsPendingUntilTheUserDecides() async throws {
         let (root, cleanup) = try TestSupport.makeTempDirectory()
         defer { cleanup() }
-        let store = ProfileStore(supportRoot: root.appendingPathComponent("support"))
-        store.load()
+        let mac = Mac("a", in: root)
         let profile = Profile(name: "Privat", updatedAt: Date(timeIntervalSince1970: 10))
-        try store.upsertThrowing(profile)
-        let cloud = root.appendingPathComponent("icloud")
-        try FileManager.default.createDirectory(at: cloud, withIntermediateDirectories: true)
+        try mac.store.upsertThrowing(profile)
+        try fm.createDirectory(
+            at: cloudFile(root).deletingLastPathComponent(), withIntermediateDirectories: true)
         let payload: [String: Any] = [
             "profiles": [],
             "tombstones": [profile.id.uuidString: "2030-09-03T18:00:00Z"],
         ]
-        let data = try JSONSerialization.data(withJSONObject: payload)
-        try data.write(to: cloud.appendingPathComponent("profiles.json"))
-        let service = ProfileSyncService(store: store, cloudDirectory: cloud)
+        try JSONSerialization.data(withJSONObject: payload).write(to: cloudFile(root))
 
-        try service.start {}
-        defer { service.stop() }
-        XCTAssertEqual(store.profiles.map(\.id), [profile.id])
-        XCTAssertTrue(service.pendingRemoteDeletions.contains(profile.id))
-        service.resolvePendingRemoteDeletion(for: profile.id)
-        XCTAssertFalse(service.pendingRemoteDeletions.contains(profile.id))
-        guard case .current = service.status else { return XCTFail("expected current sync status") }
+        mac.sync.start {}
+        defer { mac.sync.stop() }
+        await mac.sync.waitUntilIdle()
+
+        XCTAssertEqual(mac.store.profiles.map(\.id), [profile.id])
+        XCTAssertEqual(mac.sync.pendingRemoteDeletions, [profile.id])
+        guard case .current = mac.sync.status else { return XCTFail("expected current sync status") }
+
+        try mac.store.removeThrowing(profile)
+        mac.sync.resolvePendingRemoteDeletion(for: profile.id)
+        await mac.sync.waitUntilIdle()
+        XCTAssertTrue(mac.sync.pendingRemoteDeletions.isEmpty)
+    }
+
+    func testNothingIsUploadedAfterAFailedRead() async throws {
+        let (root, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let mac = Mac("a", in: root)
+        try mac.store.upsertThrowing(Profile(name: "Local"))
+        try fm.createDirectory(
+            at: cloudFile(root).deletingLastPathComponent(), withIntermediateDirectories: true)
+        let damaged = Data("not json, perhaps from a newer version".utf8)
+        try damaged.write(to: cloudFile(root))
+
+        mac.sync.start {}
+        defer { mac.sync.stop() }
+        await mac.sync.waitUntilIdle()
+        try mac.store.upsertThrowing(Profile(name: "Another"))
+        await mac.sync.waitUntilIdle()
+
+        guard case .failed = mac.sync.status else { return XCTFail("expected a failure") }
+        XCTAssertEqual(try Data(contentsOf: cloudFile(root)), damaged)
+
+        // Readable again: sync picks up by itself.
+        try Data("{\"profiles\":[]}".utf8).write(to: cloudFile(root), options: .atomic)
+        await eventually("upload") {
+            (try? String(contentsOf: cloudFile(root), encoding: .utf8))?.contains("Another") == true
+        }
+    }
+
+    func testUnavailableCloudIsRetried() async throws {
+        let (root, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let store = ProfileStore(supportRoot: root.appendingPathComponent("a"))
+        store.load()
+        let container = root.appendingPathComponent("later")
+        let sync = ProfileSyncService(store: store, cloudDirectory: container.appendingPathComponent("icloud"))
+        sync.start {}
+        defer { sync.stop() }
+        await sync.waitUntilIdle()
+        guard case .offline = sync.status else { return XCTFail("expected offline") }
+
+        try fm.createDirectory(at: container, withIntermediateDirectories: true)
+        sync.syncNow()
+        await sync.waitUntilIdle()
+        guard case .current = sync.status else { return XCTFail("expected current") }
+    }
+
+    func testTwoMacsConvergeAndThenLeaveTheFileAlone() async throws {
+        let (root, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let macs = [Mac("a", in: root), Mac("b", in: root)]
+        // Both add a profile before either has seen the other's.
+        try macs[0].store.upsertThrowing(Profile(name: "From A"))
+        try macs[1].store.upsertThrowing(Profile(name: "From B"))
+        for mac in macs { mac.sync.start {} }
+        defer { for mac in macs { mac.sync.stop() } }
+        await eventually("both lists") { macs.allSatisfy { $0.names == ["From A", "From B"] } }
+
+        try macs[0].store.upsertThrowing(Profile(name: "Later"))
+        await eventually("later change") { macs[1].names.contains("Later") }
+
+        try await Task.sleep(for: .milliseconds(300))
+        let modified = { try self.fm.attributesOfItem(atPath: self.cloudFile(root).path)[.modificationDate] as? Date }
+        let settled = try modified()
+        try await Task.sleep(for: .milliseconds(700))
+        XCTAssertEqual(try modified(), settled, "the Macs must not keep answering each other")
+    }
+
+    func testRebuiltListGetsItsNamesBackFromTheCloud() async throws {
+        let (root, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let mac = Mac("a", in: root)
+        let work = Profile(name: "Work", colorHex: "#AF52DE")
+        try mac.store.upsertThrowing(work)
+        try fm.createDirectory(at: mac.store.cliDirectory(work), withIntermediateDirectories: true)
+        mac.sync.start {}
+        defer { mac.sync.stop() }
+        await eventually("uploaded") { fm.fileExists(atPath: cloudFile(root).path) }
+        mac.sync.stop()
+
+        for url in [mac.store.profilesFileURL, mac.store.previousProfilesFileURL] { try? fm.removeItem(at: url) }
+        mac.store.load()
+        try mac.store.recoverMetadataThrowing(activeOnDisk: nil)
+        XCTAssertEqual(mac.names, ["Recovered profile"])
+
+        mac.sync.start {}
+        await eventually("name from the cloud") { mac.names == ["Work"] }
+        XCTAssertEqual(mac.store.profiles.first?.colorHex, "#AF52DE")
+    }
+
+    func testStoppedSyncIgnoresLateAnswers() async throws {
+        let (root, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let mac = Mac("a", in: root)
+        mac.sync.start {}
+        mac.sync.stop()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(mac.sync.status, .disabled)
+    }
+
+    // MARK: - Desktop suggestions
+
+    func testEveryNewHintIsSuggested() async throws {
+        let (root, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let store = ProfileStore(supportRoot: root.appendingPathComponent("a"))
+        store.load()
+        let home = Profile(name: "Home")
+        let work = Profile(name: "Work")
+        for profile in [home, work] { try store.upsertThrowing(profile) }
+        let hint = root.appendingPathComponent("config/desktop-hint")
+        try fm.createDirectory(at: hint.deletingLastPathComponent(), withIntermediateDirectories: true)
+        func write(_ profile: Profile, _ stamp: Int) throws {
+            try "\(profile.id.uuidString)\n\(stamp)\n".write(to: hint, atomically: true, encoding: .utf8)
+        }
+        try write(home, 0)
+
+        var suggested: [String] = []
+        let watcher = DesktopHintWatcher(store: store, hintFileURL: hint) { suggested.append($0.name) }
+        watcher.start()
+        defer { watcher.stop() }
+
+        // Another file in the same folder must not bring back the old hint.
+        try Data().write(to: hint.deletingLastPathComponent().appendingPathComponent("dispatcher.json"))
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(suggested, [])
+
+        try write(work, 1)
+        await eventually("first") { suggested == ["Work"] }
+        try write(home, 2)
+        await eventually("second") { suggested == ["Work", "Home"] }
+        try write(work, 3)
+        await eventually("third") { suggested == ["Work", "Home", "Work"] }
     }
 }

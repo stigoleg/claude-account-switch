@@ -24,11 +24,11 @@ public enum CopyCategory: String, CaseIterable, Codable, Sendable, Identifiable 
 
     public var displayName: String {
         switch self {
-        case .cliMCPServers: return "MCP servers (CLI)"
-        case .cliPlugins: return "Plugins (CLI)"
-        case .cliSkillsAndCommands: return "Skills, commands & agents (CLI)"
-        case .cliSettings: return "Settings (CLI)"
-        case .desktopMCPAndConfig: return "MCP servers & settings (Desktop)"
+        case .cliMCPServers: return "MCP servers (Terminal)"
+        case .cliPlugins: return "Plugins (Terminal)"
+        case .cliSkillsAndCommands: return "Skills, commands and agents (Terminal)"
+        case .cliSettings: return "Settings (Terminal)"
+        case .desktopMCPAndConfig: return "MCP servers and settings (Desktop)"
         case .desktopExtensions: return "Extensions (Desktop)"
         }
     }
@@ -37,18 +37,18 @@ public enum CopyCategory: String, CaseIterable, Codable, Sendable, Identifiable 
         switch self {
         case .cliMCPServers:
             return
-                "Per-profile CLI MCP servers exist only with shell integration (CLAUDE_CONFIG_DIR). Without it, the CLI reads the global ~/.claude.json, which this app doesn't manage."
+                "The servers you added for all projects."
         case .cliPlugins:
             return
-                "Installed plugins, marketplaces and blocklist — copied as one unit so the manifest stays consistent."
+                "All installed plugins and marketplaces, copied together."
         case .cliSkillsAndCommands:
-            return "skills/, commands/, agents/ and CLAUDE.md."
+            return "Also CLAUDE.md, your instructions for all projects."
         case .cliSettings:
-            return "settings.json — includes permissions and hooks."
+            return "Includes permissions and hooks."
         case .desktopMCPAndConfig:
-            return "MCP servers and preferences from claude_desktop_config.json. Sign-in state is never copied."
+            return "The servers and preferences in claude_desktop_config.json."
         case .desktopExtensions:
-            return "Installed Desktop extensions and their settings — copied as one unit."
+            return "All installed extensions and their settings, copied together."
         }
     }
 }
@@ -149,18 +149,17 @@ public enum ConfigCopyError: LocalizedError {
         case .sourceEqualsTarget:
             return "Source and target profile are the same."
         case .unreadableJSON(let url):
-            return "\(url.lastPathComponent) couldn't be parsed as JSON — fix or remove it, then retry."
+            return "\(url.lastPathComponent) couldn’t be parsed as JSON — fix or remove it, then retry."
         case .ioFailure(let message):
             return message
-        case .partialFailure(let completed, let failedItem, let underlying):
-            return "Copy stopped at \"\(failedItem.displayName)\": \(underlying.localizedDescription). "
-                + "\(completed.copied.count) item(s) were attempted before the failure; "
-                + "the target was restored from the durable rollback bundle."
+        case .partialFailure(_, let failedItem, let underlying):
+            return
+                "Copying stopped at “\(failedItem.displayName)”, and everything was put back as it was. \(underlying.localizedDescription)"
         case .stalePlan:
             return
-                "The source or target configuration changed after preview. Review a fresh copy plan before continuing."
+                "One of the profiles changed in the meantime. Go back and review the copy again."
         case .rollbackFailed(let message):
-            return "Copy failed and automatic rollback also failed: \(message)"
+            return "Copying failed, and putting things back failed too: \(message)"
         }
     }
 }
@@ -675,6 +674,9 @@ public struct ConfigCopyService: @unchecked Sendable {
                                 trashedExisting = true
                             }
                         }
+                        if item.category == .cliPlugins {
+                            try PluginPaths.adopt(from: sourceRoot, into: targetRoot, fm: fm)
+                        }
                         if trashedExisting, plan.mode == .merge { summary.trashed.append(item) }
                         summary.copied.append(item)
                     }
@@ -1030,6 +1032,13 @@ public struct ConfigCopyService: @unchecked Sendable {
         for relative in relativePaths.sorted() {
             let url = root.appendingPathComponent(relative)
             guard itemExists(url) else { continue }
+            if PluginPaths.manifests.contains(relative),
+                let json = PluginPaths.comparableManifest(url, cliRoot: root).flatMap(canonicalJSON)
+            {
+                hasher.update(data: Data(relative.utf8))
+                hasher.update(data: json)
+                continue
+            }
             guard hashInto(&hasher, url: url, relative: relative) else { return nil }
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
@@ -1073,7 +1082,7 @@ public struct ConfigCopyService: @unchecked Sendable {
         let modified = (attrs[.modificationDate] as? Date).map { formatter.string(from: $0) } ?? "?"
         if type == .typeDirectory {
             let count = (try? fm.subpathsOfDirectory(atPath: url.path).count) ?? 0
-            return "\(count) file(s), modified \(modified)"
+            return "\(counted(count, "file")), modified \(modified)"
         }
         let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
         return "\(size) bytes, modified \(modified)"
@@ -1091,6 +1100,6 @@ public struct ConfigCopyService: @unchecked Sendable {
                 files += 1
             }
         }
-        return "\(files) file(s)"
+        return counted(files, "file")
     }
 }

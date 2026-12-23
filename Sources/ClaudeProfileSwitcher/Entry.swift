@@ -28,7 +28,7 @@ enum ClaudeProfileSwitcherEntry {
           --json      With --doctor: print the report as JSON.
           --fix       With --doctor: first apply safe repairs (move broken Cowork VM
                       folders aside, remove stale temp links, reinstall shell
-                      integration). Folders are not moved while Claude Desktop
+                      integration, correct plugin paths). Folders are not moved while Claude Desktop
                       runs. Never runs the layout migration or reinstalls the
                       shared Claude setup; those need the app. Exit status 2 if
                       the menu bar app is running.
@@ -85,7 +85,7 @@ enum DoctorCommand {
             guard let action = finding.repair else { continue }
             if action.needsApp {
                 fputs(
-                    "Needs the app: \(finding.title) — use Manage Profiles or Diagnose & Repair in the menu bar app.\n",
+                    "Needs the app: \(finding.title) — use Settings or Diagnose & Repair in the menu bar app.\n",
                     log)
                 printed = true
                 continue
