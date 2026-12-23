@@ -45,6 +45,40 @@ for f in "$SHARED"/agents/*.md; do
   fi
 done
 
+# An invalid header makes Claude Code load the file without name and
+# description, silently. $1 = file, $2 = the name it must have.
+header_problem(){
+  awk -v want="$2" '
+    NR == 1 { if ($0 != "---") { print "no header"; bad=1; exit } next }
+    $0 == "---" { closed=1; exit }
+    {
+      i = index($0, ": ")
+      if (i == 0 || $0 !~ /^[A-Za-z_-]+: /) { print "invalid line: " $0; bad=1; exit }
+      key = substr($0, 1, i-1); value = substr($0, i+2)
+      if (value ~ /^"/) {
+        inner = substr(value, 2, length(value)-2); gsub(/\\\\|\\"/, "", inner)
+        if (value !~ /[^\\]"$/ || inner ~ /"/) { print "bad quotes in " key; bad=1; exit }
+      } else if (value ~ /: | #|:$/ || value ~ /^[^A-Za-z0-9\/.~_(-]/) {
+        print key " needs quotes"; bad=1; exit
+      }
+      gsub(/^"|"$/, "", value); v[key] = value
+    }
+    END {
+      if (bad) exit
+      if (!closed) print "header is not closed"
+      else if (v["name"] != want) print "name is \"" v["name"] "\", expected \"" want "\""
+      else if (v["description"] == "") print "no description"
+      else if (length(v["description"]) > 1536) print "description is longer than 1536 characters"
+    }' "$1"
+}
+echo "== Agent and skill headers =="
+for f in "$SHARED"/agents/*.md "$SHARED"/skills/*/SKILL.md; do
+  [ -f "$f" ] || continue
+  case "$f" in */SKILL.md) want=$(basename "$(dirname "$f")") ;; *) want=$(basename "$f" .md) ;; esac
+  p=$(header_problem "$f" "$want")
+  [ -z "$p" ] && ok "$want" || no "$want: $p"
+done
+
 TF=$(mktemp /tmp/v.XXXX.jsonl)
 h(){ jq -nc --arg t "$TF" --argjson ti "$1" '{tool_name:"Agent",transcript_path:$t,tool_input:$ti}' | bash "$HOOK"; }
 chk(){ got=$(h "$2" | jq -rc 'if .hookSpecificOutput.permissionDecision=="deny" then "DENY" else .hookSpecificOutput.updatedInput.model // "PASS" end' 2>/dev/null); [ -z "$got" ] && got=PASS

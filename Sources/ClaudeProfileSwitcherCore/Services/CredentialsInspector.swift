@@ -3,7 +3,10 @@ import Foundation
 private actor ClaudeCodeStatusCache {
     static let shared = ClaudeCodeStatusCache()
     private var values: [String: (date: Date, status: ClaudeCodeAuthStatus)] = [:]
+    private var running: [String: Task<ClaudeCodeAuthStatus, any Error>] = [:]
 
+    /// Callers that arrive while a check is running share its result, so a slow
+    /// `claude` never has several copies of the same question open.
     func status(
         for directory: URL,
         runner: any ClaudeCodeRunning,
@@ -13,13 +16,22 @@ private actor ClaudeCodeStatusCache {
         if let cached = values[key], Date().timeIntervalSince(cached.date) < ttl {
             return cached.status
         }
-        let status = try await runner.authStatus(configDirectory: directory)
-        values[key] = (.now, status)
-        return status
+        if let task = running[key] { return try await task.value }
+        let task = Task { try await runner.authStatus(configDirectory: directory) }
+        running[key] = task
+        let result = await task.result
+        // After an invalidation the answer predates the sign-out: don't keep it.
+        if running[key] == task {
+            running[key] = nil
+            if case .success(let status) = result { values[key] = (.now, status) }
+        }
+        return try result.get()
     }
 
     func invalidate(_ directory: URL) {
-        values.removeValue(forKey: directory.standardizedFileURL.path)
+        let key = directory.standardizedFileURL.path
+        values[key] = nil
+        running[key] = nil
     }
 }
 
@@ -30,6 +42,8 @@ public struct SurfaceStatus: Equatable, Sendable {
         case signedOut
         /// The CLI or Desktop status command/file could not be read safely.
         case unknown
+        /// The first check is still running.
+        case checking
     }
     public let state: State
     /// File modification date of the credential marker, if present.
@@ -44,6 +58,7 @@ public struct SurfaceStatus: Equatable, Sendable {
     }
 
     public static let signedOut = SurfaceStatus(state: .signedOut, lastUpdated: nil, note: nil)
+    public static let checking = SurfaceStatus(state: .checking, lastUpdated: nil, note: nil)
 
     public var isSignedIn: Bool { state == .signedIn }
     public var isUnknown: Bool { state == .unknown }
@@ -171,7 +186,7 @@ public struct CredentialsInspector: @unchecked Sendable {
             return SurfaceStatus(
                 state: .unknown,
                 lastUpdated: nil,
-                note: "config.json was unreadable as JSON; couldn't determine sign-in state.")
+                note: "config.json was unreadable as JSON; couldn’t determine sign-in state.")
         }
 
         // Token is an encrypted blob under "oauth:tokenCache". When the user
@@ -222,7 +237,7 @@ public struct CredentialsInspector: @unchecked Sendable {
             return SurfaceStatus(
                 state: .unknown,
                 lastUpdated: nil,
-                note: "Could not verify this profile with `claude auth status`: \(error.localizedDescription)"
+                note: "Claude Code did not say whether this profile is signed in. \(error.localizedDescription)"
             )
         }
     }

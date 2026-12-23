@@ -1,6 +1,6 @@
 ---
 name: deliverable-production
-description: End-to-end process for producing polished business deliverables — reports, decision memos, meeting-preparation packs, proposals, tender responses, presentations, spreadsheets. Use when a document, deck, or spreadsheet is the final deliverable and quality matters: research, outline, draft, build with document tooling, verify.
+description: "Use when the final result is a document others will read or decide from: a report, decision memo, proposal, presentation, spreadsheet or meeting-preparation pack. Covers the whole process: clarify the brief, research with sources, agree on an outline, draft, build the file with the document tools, and verify it before delivery. Not for quick notes, chat answers or code documentation."
 ---
 
 # Producing business deliverables
@@ -66,7 +66,8 @@ no more than two accent colors; tables over paragraphs for comparisons; every
 chart labelled with its unit and source; no slide that needs the speaker to be
 comprehensible if the deck will be sent rather than presented.
 
-Norwegian audiences get bokmål — load `norwegian-business-writing` for the prose.
+Write in the language of the audience, including headings, number formats and
+dates.
 
 ## 6. Verify
 
@@ -91,16 +92,6 @@ needs to close.
 
 ## Templates
 
-**Decision memo**: Bakgrunn → Alternativer → Vurdering → Anbefaling →
-Konsekvenser (cost, risk, resources, timeline) → Beslutning som bes tatt.
-
-**Meeting-preparation pack**: objective of the meeting → participants and their
-interests → agenda with time budget → talking points and supporting facts →
-anticipated objections with responses → risks → desired outcome and fallback.
-
-**Slide-deck storyline checklist**:
-- One message per slide, written as a sentence
-- The sentences read in order form the argument
-- Executive summary slide up front for decks over ~10 slides
-- Every claim slide is backed by a data or evidence slide, or drops the claim
-- Closing slide states the ask, not a thank-you
+Structures for decision memos, reports, proposals, meeting-preparation packs,
+slide decks and spreadsheets are in [references/templates.md](references/templates.md).
+Read it before outlining one of these.

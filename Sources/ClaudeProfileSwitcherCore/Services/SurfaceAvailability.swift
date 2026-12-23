@@ -25,9 +25,8 @@ public protocol SurfaceLocator: Sendable {
 /// Production locator.
 ///
 /// - Desktop: Launch Services lookup by bundle identifier.
-/// - CLI: fast scan of well-known install locations first, then a one-shot
-///   `command -v claude` in the user's login shell (with a hard timeout) so
-///   PATH customizations in rc files are honored.
+/// - CLI: fast scan of well-known install locations first, then the PATH of the
+///   user's own shell (with a hard timeout) so customizations are honored.
 public struct SystemSurfaceLocator: SurfaceLocator {
     /// Wall-clock cap on the login-shell lookup. Login shells that hang on a
     /// slow rc file shouldn't stall surface detection; we fail closed.
@@ -36,18 +35,22 @@ public struct SystemSurfaceLocator: SurfaceLocator {
     public let cliCandidatePaths: [URL]
     public let dispatcherPath: URL
     let shellLookup: @Sendable () async -> String?
+    private let discovery: ClaudeDiscovery?
 
     public init(
         cliCandidatePaths: [URL]? = nil,
         dispatcherPath: URL? = nil,
         shellLookup: (@Sendable () async -> String?)? = nil
     ) {
-        self.cliCandidatePaths = cliCandidatePaths ?? Self.defaultCandidatePaths()
-        self.dispatcherPath =
+        self.cliCandidatePaths = cliCandidatePaths ?? ClaudeExecutableLocator.installCandidates()
+        let dispatcher =
             dispatcherPath
             ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/claude-profile-switcher/bin/claude")
-        self.shellLookup = shellLookup ?? { await Self.loginShellLookup() }
+        self.dispatcherPath = dispatcher
+        // Injected lookups must not leak into the process-wide discovery.
+        self.discovery = shellLookup == nil ? .shared : nil
+        self.shellLookup = shellLookup ?? { await Self.loginShellLookup(excluding: dispatcher) }
     }
 
     @MainActor
@@ -57,86 +60,38 @@ public struct SystemSurfaceLocator: SurfaceLocator {
     }
 
     public func cliExecutableURL() async -> URL? {
-        let fm = FileManager.default
-        let dispatcher = dispatcherPath.resolvingSymlinksInPath().standardizedFileURL
-        for candidate in cliCandidatePaths {
-            var isDir: ObjCBool = false
-            if fm.fileExists(atPath: candidate.path, isDirectory: &isDir),
-                !isDir.boolValue,
-                fm.isExecutableFile(atPath: candidate.path),
-                candidate.resolvingSymlinksInPath().standardizedFileURL != dispatcher
-            {
-                return candidate
-            }
+        if let match = ClaudeExecutableLocator.firstExecutable(in: cliCandidatePaths, excluding: [dispatcherPath]) {
+            return match
         }
-        guard let path = await shellLookup(), !path.isEmpty else { return nil }
-        let url = URL(fileURLWithPath: path)
-        guard fm.isExecutableFile(atPath: url.path),
-            url.resolvingSymlinksInPath().standardizedFileURL != dispatcher
-        else { return nil }
-        return url
+        let found = await shellLookup().flatMap { path in
+            ClaudeExecutableLocator.firstExecutable(
+                in: path.isEmpty ? [] : [URL(fileURLWithPath: path)], excluding: [dispatcherPath])
+        }
+        discovery?.record(found)
+        return found
     }
 
-    /// Well-known `claude` install locations, cheapest checks first.
-    /// Includes legacy and current installer locations. ProfileManager adds
-    /// stable profile-local candidates while migrating v1 installations.
-    static func defaultCandidatePaths() -> [URL] {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        return [
-            home.appendingPathComponent(".claude/local/claude"),
-            home.appendingPathComponent(".local/bin/claude"),
-            URL(fileURLWithPath: "/opt/homebrew/bin/claude"),
-            URL(fileURLWithPath: "/usr/local/bin/claude"),
-            home.appendingPathComponent("bin/claude"),
-            home.appendingPathComponent(".npm-global/bin/claude"),
-        ]
-    }
+    private static let pathMarker = "__CLAUDE_PROFILE_SWITCHER_PATH__"
 
-    /// `command -v claude` via the user's login shell, off-main, with the same
-    /// subprocess-timeout pattern as `KeychainProbe`.
-    static func loginShellLookup() async -> String? {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-                let task = Process()
-                task.launchPath = shell
-                task.arguments = ["-l", "-c", "command -v claude"]
-                let out = Pipe()
-                task.standardOutput = out
-                task.standardError = Pipe()
-
-                var timedOut = false
-                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .background))
-                timer.schedule(deadline: .now() + Self.shellTimeout)
-                timer.setEventHandler {
-                    if task.isRunning {
-                        timedOut = true
-                        task.terminate()
-                    }
-                }
-                timer.resume()
-
-                do {
-                    try task.run()
-                } catch {
-                    timer.cancel()
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let data = out.fileHandleForReading.readDataToEndOfFile()
-                task.waitUntilExit()
-                timer.cancel()
-
-                guard !timedOut, task.terminationStatus == 0,
-                    let output = String(data: data, encoding: .utf8)
-                else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
-                continuation.resume(returning: trimmed.isEmpty ? nil : trimmed)
+    /// Ask the user's shell for its PATH and search that ourselves. `command -v
+    /// claude` would only find our own dispatcher once it is installed. The
+    /// interactive pass covers PATH changes made in `.zshrc` and `.bashrc`.
+    static func loginShellLookup(excluding dispatcher: URL) async -> String? {
+        let shell = URL(fileURLWithPath: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh")
+        for flags in [["-l"], ["-l", "-i"]] {
+            guard
+                let output = try? await Subprocess.runInBackground(
+                    shell, flags + ["-c", "echo \(pathMarker)\"$PATH\""], timeout: shellTimeout),
+                let line = String(decoding: output.stdout, as: UTF8.self)
+                    .split(separator: "\n").last(where: { $0.contains(pathMarker) }),
+                let marker = line.range(of: pathMarker)
+            else { continue }
+            let candidates = ClaudeExecutableLocator.pathCandidates(String(line[marker.upperBound...]))
+            if let match = ClaudeExecutableLocator.firstExecutable(in: candidates, excluding: [dispatcher]) {
+                return match.path
             }
         }
+        return nil
     }
 }
 

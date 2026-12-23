@@ -385,6 +385,39 @@ final class ConfigCopyServiceTests: XCTestCase {
             "target-cache", "cache/ is never copied")
     }
 
+    func testCopiedPluginsUseTheTargetsOwnFolder() throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        let cached = "plugins/cache/market/tool/1.0"
+        try write("code", to: h.srcCLI.appendingPathComponent("\(cached)/plugin.json"))
+        try write("other", to: h.srcCLI.appendingPathComponent("plugins/cache/unused/plugin.json"))
+        try writeJSON(
+            [
+                "plugins": [
+                    "tool@market": [["installPath": h.srcCLI.appendingPathComponent(cached).path]],
+                    "gone@market": [["installPath": "/nowhere/plugins/cache/market/gone/1.0"]],
+                ]
+            ],
+            to: h.srcCLI.appendingPathComponent("plugins/installed_plugins.json"))
+
+        let summary = try h.svc.execute(try plan(h, categories: [.cliPlugins], mode: .merge))
+        XCTAssertEqual(summary.copied.count, 1)
+
+        let json = try XCTUnwrap(
+            JSONSerialization.jsonObject(
+                with: Data(contentsOf: h.tgtCLI.appendingPathComponent("plugins/installed_plugins.json")))
+                as? [String: [String: [[String: String]]]])
+        let copied = h.tgtCLI.appendingPathComponent(cached)
+        XCTAssertEqual(json["plugins"]?["tool@market"]?.first?["installPath"], copied.path)
+        XCTAssertEqual(
+            json["plugins"]?["gone@market"]?.first?["installPath"], "/nowhere/plugins/cache/market/gone/1.0")
+        XCTAssertTrue(fm.fileExists(atPath: copied.appendingPathComponent("plugin.json").path))
+        XCTAssertFalse(fm.fileExists(atPath: h.tgtCLI.appendingPathComponent("plugins/cache/unused").path))
+
+        let again = try categoryPlan(try plan(h, categories: [.cliPlugins], mode: .merge), .cliPlugins)
+        XCTAssertEqual(again.identical.count, 1, "the same plugins under another profile folder are equal")
+    }
+
     // MARK: - Desktop config remainder
 
     func testJSONRemainderMerge() throws {

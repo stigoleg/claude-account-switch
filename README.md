@@ -32,37 +32,41 @@ brew tap stigoleg/tap
 brew install --cask claude-profile-switcher
 ```
 
-Update with `brew update && brew upgrade --cask claude-profile-switcher`, then reopen the app. If Homebrew warns that the tap is untrusted, run `brew trust --cask stigoleg/tap/claude-profile-switcher`.
+If Homebrew warns that the tap is untrusted, run `brew trust --cask stigoleg/tap/claude-profile-switcher`.
 
 Or download the notarized `.dmg` or `.zip` from the [latest release](https://github.com/stigoleg/claude-account-switch/releases/latest). Requires macOS 14 (Sonoma) or newer.
 
+**Updates.** The app looks for new releases on GitHub and shows when there is one. Choose Update…, and it downloads, checks and installs the new version and opens again. Homebrew leaves updates to the app; to use Homebrew anyway, run `brew upgrade --cask --greedy claude-profile-switcher`. Version 2.0.0 and older can't update themselves, so update those with that command or a new download.
+
 ## Getting started
 
-1. **Migrate (once).** Existing v1 profiles are backed up first (verified APFS copy-on-write); the backup is never deleted automatically.
-2. **Add an account.** Manage Profiles → name → Create + Sign In. Desktop signs in first, then a Terminal opens `claude` for the CLI login.
-3. **Switch.** Click the colored circle in the menu bar and pick a profile.
+1. **Set up (once).** The window opens the first time you start the app. What you have in Claude now becomes your first profile. Your data is backed up first, one line is added to your shell startup files, and you sign in to Claude Code once more.
+2. **Add an account.** Menu bar icon → New Profile…, give it a name, and sign in to Claude Desktop, Claude Code or both.
+3. **Switch.** Click the icon in the menu bar and pick a profile. If Claude Desktop is open, it reopens with that profile. New terminal sessions use it too.
 
 ## Features
 
-**Profiles.** Each card shows Desktop and CLI sign-in status, with sign-in/out per app. Rename, recolor, or delete (to the Trash). Copy Config From brings MCP servers, plugins, skills and settings from another profile, never logins or history, and warns when secrets are detected.
+Settings… in the menu opens a window with three panes: General, Profiles and Terminal.
 
-**Pin a project to an account.** Install shell integration (zsh, bash, fish) from Manage Profiles, then:
+**Profiles.** The list shows which profile is active and whether you are signed in. Click ⓘ to change the name and color, sign in or out of each app, copy settings, or delete the profile (to the Trash). Copying settings brings MCP servers, plugins, skills and settings from another profile, never sign-ins or history, and warns when passwords or keys may come along.
+
+**Pin a folder to a profile.** In the Terminal pane, turn on profiles in Terminal (zsh, bash and fish), choose a profile and a folder. `claude` then always uses that profile there. The pin is a small file, so this does the same:
 
 ```bash
-echo "work" > ~/repos/work-monorepo/.claude-profile   # claude in this tree always runs as "work"
+echo "Work" > ~/repos/work-monorepo/.claude-profile
 ```
 
-Optionally get a notification when you enter a pinned project that doesn't match the active Desktop profile. Open a new shell after installing.
+In the General pane you can also get a notification when you use `claude` in a folder pinned to another profile than the one Claude Desktop uses.
 
-**iCloud sync.** "Sync profiles via iCloud Drive" keeps names, colors and deletions consistent across your Macs. Credentials never sync, and a remote deletion never removes local data without asking.
+**iCloud sync.** Keeps the names, colors and deletions of your profiles the same on all your Macs. Sign-ins never sync, and a profile deleted on another Mac is not removed here without asking.
 
-**Shared Claude setup (optional).** A bundled Claude Code setup you can install per profile: a `CLAUDE.md` operating model, four subagents (`code-scout`, `doc-researcher`, `implementer`, `verifier`) with the Karpathy coding principles built in, three skills, a status line, and a hook that pins subagent models. Install it from a profile's … menu or when creating a profile.
+**Shared Claude setup (optional).** A bundled Claude Code setup you can install per profile: a `CLAUDE.md` operating model, four subagents (`code-scout`, `doc-researcher`, `implementer`, `verifier`) with the Karpathy coding principles built in, two skills (`claude-profiles` answers which account a session uses and helps when something doesn't work, `deliverable-production` writes polished documents), a status line, and a hook that pins subagent models. Add it under ⓘ in the list of profiles, or when creating a profile. Updating it updates every profile that uses it.
 - Your own skills, hooks and settings are kept, and `settings.json` is backed up first.
-- "Bypass permission prompts" (yolo) is a separate opt-in that is off by default.
+- "No permission prompts" is a separate choice that is off by default.
 - The status line and the hook need [jq](https://jqlang.org) (`brew install jq`).
 - Details and developer scripts are in [`SharedConfig/`](SharedConfig/README.md).
 
-**Diagnose & Repair.** Menu bar → Diagnose & Repair… checks the profile layout, Claude Desktop's Cowork VM files, the shell integration and the shared setup. Checking changes nothing. Fixes are per item, and Copy Report gives text you can paste into a support request. The same report works without the UI:
+**Diagnose & Repair.** Menu bar → Diagnose & Repair… checks your profiles, Claude Desktop's Cowork files, the `claude` command and the shared setup. Checking changes nothing. Fixes are per item, and Copy Report gives text you can paste into a support request. The same report works without the UI:
 
 ```sh
 "/Applications/Claude Profile Switcher.app/Contents/MacOS/ClaudeProfileSwitcher" --doctor [--json] [--fix]
@@ -74,16 +78,17 @@ Optionally get a notification when you enter a pinned project that doesn't match
 
 | Symptom | Fix |
 |---|---|
-| Cowork: `failed to open SDK binary … too many levels of symbolic links` | Run Diagnose & Repair. Either the Desktop folder is still a v1 symlink (fix: migrate), or there is a symlink in `claude-code-vm`/`vm_bundles`. The fix moves that folder to `ClaudeProfileSwitcher/repairs/` and Desktop downloads a fresh one. Delete the moved copy once Desktop works, because `vm_bundles` can be many GB. |
-| "Migration or recovery required" | Use the button in the Manage Profiles banner, or Diagnose & Repair. Switching stays disabled until the layout is safe. |
+| Cowork: `failed to open SDK binary … too many levels of symbolic links` | Run Diagnose & Repair. Either the Desktop folder is still a symlink from version 1 (the fix is setup), or there is a symlink in `claude-code-vm`/`vm_bundles`. The fix moves that folder to `ClaudeProfileSwitcher/repairs/` and Desktop downloads a fresh one. Delete the moved copy once Desktop works, because `vm_bundles` can be many GB. |
+| "Something needs repair before you can switch profiles" | Choose Diagnose & Repair… next to the message. It explains what is wrong and what each repair does. |
+| "No Claude profile is active" in the terminal | Profiles are turned off or setup is not finished. Open Settings… from the menu bar icon. |
 | An open terminal still uses the old account | Expected. Open a new terminal. |
 | Claude Desktop won't quit during a switch | The app force quits after 8 seconds. If that fails, quit it manually and retry. |
-| Restore the migration backup | Use Verify Backup or Restore Backup in the Manage Profiles banner. |
-| Want everything back to stock | Menu bar → Disable & Restore Default Layout. It restores the selected profile to `~/.claude` and removes the shell hooks. Other profiles and backups stay on disk. Don't move profile folders by hand. |
+| Go back to how things were before setup | Settings → General → Backup → Manage → Restore… |
+| Stop using the app | Settings → General → Turn Off…. Claude goes back to its standard folders with the active profile's data. Your other profiles stay on disk, and you can turn it on again. Don't move profile folders by hand. |
 
 ## Privacy
 
-Profile data stays on disk with normal permissions, as with Claude's own defaults. iCloud sync carries metadata only. The app isn't sandboxed, because managing files outside its own container is its job. Releases are Developer ID signed, hardened and notarized, with SHA-256 checksums and an SPDX SBOM.
+Profile data stays on disk with normal permissions, as with Claude's own defaults. iCloud sync carries metadata only. The app asks GitHub for the newest release when it opens and once a day; it sends nothing about you or your profiles, but GitHub sees your IP address, as with any web request. Turn this off in Settings → General → Updates. The app isn't sandboxed, because managing files outside its own container is its job. Releases are Developer ID signed, hardened and notarized, with SHA-256 checksums and an SPDX SBOM. An update is installed only if it has the same developer signature as the app you run and is notarized by Apple.
 
 ## Development
 

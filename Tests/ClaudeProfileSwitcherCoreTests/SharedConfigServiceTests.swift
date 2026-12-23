@@ -470,6 +470,165 @@ final class SharedConfigServiceTests: XCTestCase {
         defer { h.cleanup() }
         let contents = h.service.bundledContents()
         XCTAssertEqual(contents.agents, ["code-scout", "doc-researcher", "implementer", "verifier"])
-        XCTAssertTrue(contents.skills.contains("deliverable-production"))
+        XCTAssertEqual(contents.skills, ["claude-profiles", "deliverable-production"])
+    }
+
+    // MARK: - Updates
+
+    /// Second profile next to the harness's own.
+    private func addProfile(_ h: Harness) throws -> (id: UUID, cli: URL) {
+        let id = UUID()
+        let cli = h.service.cliDirectory(id)
+        try fm.createDirectory(at: cli, withIntermediateDirectories: true)
+        return (id, cli)
+    }
+
+    /// Turns the deployed copy into one from an older release: without
+    /// `claude-profiles`, with a skill that has since been removed.
+    private func makeOlderRelease(_ h: Harness, edited: Bool) throws {
+        let skills = h.deployed.appendingPathComponent("skills")
+        try fm.removeItem(at: skills.appendingPathComponent("claude-profiles"))
+        let retired = skills.appendingPathComponent("retired")
+        try fm.createDirectory(at: retired, withIntermediateDirectories: true)
+        try Data("retired skill".utf8).write(to: retired.appendingPathComponent("SKILL.md"))
+        // Record the content as shipped, by an older version.
+        let bundle = h.root.appendingPathComponent("older-bundle")
+        try fm.createDirectory(at: bundle, withIntermediateDirectories: true)
+        try fm.copyItem(at: h.deployed, to: bundle.appendingPathComponent("claude-shared"))
+        try fm.removeItem(at: bundle.appendingPathComponent("claude-shared/.version"))
+        try fm.copyItem(
+            at: Self.repoBundle.appendingPathComponent("settings-fragment.json"),
+            to: bundle.appendingPathComponent("settings-fragment.json"))
+        let older = SharedConfigService(
+            bundleURL: bundle, deployedURL: h.deployed, profilesDirectory: h.service.profilesDirectory,
+            runner: TestModeClaudeCodeRunner())
+        try older.deploy(overwriteLocalEdits: true)
+        for profile in try fm.contentsOfDirectory(atPath: h.service.profilesDirectory.path) {
+            try older.install(profileID: XCTUnwrap(UUID(uuidString: profile)), yolo: nil)
+        }
+        if edited { try Data("my edits".utf8).write(to: h.deployed.appendingPathComponent("CLAUDE.md")) }
+    }
+
+    func testUpdateBringsAlongEveryProfileThatUsesTheSetup() throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        let other = try addProfile(h)
+        for id in [h.profileID, other.id] { try h.service.install(profileID: id, yolo: nil) }
+        try makeOlderRelease(h, edited: false)
+        let unrelated = try addProfile(h)
+        XCTAssertEqual(h.service.status(profileID: other.id), .outdated)
+
+        try h.service.install(profileID: h.profileID, yolo: nil)
+
+        for (id, cli) in [(h.profileID, h.cli), other] {
+            XCTAssertEqual(h.service.status(profileID: id), .installed(yolo: false))
+            XCTAssertNotNil(linkDestination(cli.appendingPathComponent("skills/claude-profiles")))
+            XCTAssertFalse(fm.fileExists(atPath: cli.appendingPathComponent("skills/retired").path))
+        }
+        XCTAssertEqual(h.service.status(profileID: unrelated.id), .notInstalled)
+    }
+
+    func testRetiredSkillFromAnEditedCopyStaysInTheProfilesThatUsedIt() throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        let other = try addProfile(h)
+        for id in [h.profileID, other.id] { try h.service.install(profileID: id, yolo: nil) }
+        try makeOlderRelease(h, edited: true)
+
+        try h.service.install(profileID: h.profileID, yolo: nil, overwriteLocalEdits: true)
+
+        for (id, cli) in [(h.profileID, h.cli), other] {
+            let skill = cli.appendingPathComponent("skills/retired")
+            XCTAssertNil(linkDestination(skill), "a real folder of the profile's own")
+            XCTAssertEqual(try String(contentsOf: skill.appendingPathComponent("SKILL.md")), "retired skill")
+            XCTAssertEqual(h.service.status(profileID: id), .installed(yolo: false))
+        }
+    }
+
+    func testUpdatingOneProfileKeepsAnotherProfilesOwnFiles() throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        let other = try addProfile(h)
+        for id in [h.profileID, other.id] { try h.service.install(profileID: id, yolo: nil) }
+        try makeOlderRelease(h, edited: false)
+        let own = other.cli.appendingPathComponent("CLAUDE.md")
+        try fm.removeItem(at: own)
+        try Data("mine".utf8).write(to: own)
+
+        try h.service.install(profileID: h.profileID, yolo: nil)
+        XCTAssertEqual(try String(contentsOf: own), "mine")
+    }
+
+    func testReplacedLocalSkillIsBackedUpWhereClaudeDoesNotLoadIt() throws {
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        let skill = h.cli.appendingPathComponent("skills/claude-profiles")
+        try fm.createDirectory(at: skill, withIntermediateDirectories: true)
+        try Data("mine".utf8).write(to: skill.appendingPathComponent("SKILL.md"))
+
+        try h.service.install(profileID: h.profileID, yolo: nil)
+
+        XCTAssertEqual(
+            try fm.contentsOfDirectory(atPath: h.cli.appendingPathComponent("skills").path).sorted(),
+            ["claude-profiles", "deliverable-production"])
+        let backup = try XCTUnwrap(backups(h, prefix: "skills.backup-").first)
+        XCTAssertEqual(
+            try String(contentsOf: h.cli.appendingPathComponent("\(backup)/claude-profiles/SKILL.md")), "mine")
+    }
+
+    // MARK: - Bundled content
+
+    /// Claude Code loads a file with an invalid header without its name and
+    /// description, and says nothing about it.
+    private func header(_ text: String) throws -> [String: String] {
+        struct Invalid: Error { let reason: String }
+        let lines = text.components(separatedBy: "\n")
+        guard lines.first == "---", let end = lines.dropFirst().firstIndex(of: "---") else {
+            throw Invalid(reason: "no closed header")
+        }
+        var result: [String: String] = [:]
+        for line in lines[1..<end] {
+            guard let colon = line.range(of: ": "), line.first?.isLetter == true else { throw Invalid(reason: line) }
+            var value = String(line[colon.upperBound...])
+            if value.hasPrefix("\"") {
+                value = try JSONDecoder().decode(String.self, from: Data(value.utf8))
+            } else if value.contains(": ") || value.contains(" #") || value.hasSuffix(":")
+                || value.first.map({ "&*!|>'%@`[]{},?-#".contains($0) }) == true
+            {
+                throw Invalid(reason: "needs quotes: \(line)")
+            }
+            result[String(line[..<colon.lowerBound])] = value
+        }
+        return result
+    }
+
+    func testEveryAgentAndSkillHasAValidHeader() throws {
+        let shared = Self.repoBundle.appendingPathComponent("claude-shared")
+        let h = try makeHarness()
+        defer { h.cleanup() }
+        let contents = h.service.bundledContents()
+        let files =
+            contents.agents.map { ($0, "agents/\($0).md") } + contents.skills.map { ($0, "skills/\($0)/SKILL.md") }
+        for (name, path) in files {
+            let text = try String(contentsOf: shared.appendingPathComponent(path), encoding: .utf8)
+            let header = try header(text)
+            XCTAssertEqual(header["name"], name, path)
+            let description = try XCTUnwrap(header["description"], path)
+            XCTAssertFalse(description.isEmpty, path)
+            XCTAssertLessThanOrEqual(description.count, 1536, path)
+            XCTAssertLessThan(text.components(separatedBy: "\n").count, 500, path)
+        }
+        XCTAssertThrowsError(try header("---\nname: x\ndescription: a: b\n---\n"))
+    }
+
+    /// The bundled setup is for everyone, not for one line of work or country.
+    func testBundledSetupIsNeutral() throws {
+        let shared = Self.repoBundle.appendingPathComponent("claude-shared")
+        for path in try fm.subpathsOfDirectory(atPath: shared.path) where path.hasSuffix(".md") {
+            let text = try String(contentsOf: shared.appendingPathComponent(path), encoding: .utf8).lowercased()
+            for word in ["norweg", "bokmål", "consult", "tender", "candidate"] {
+                XCTAssertFalse(text.contains(word), "\(path) mentions \(word)")
+            }
+        }
     }
 }

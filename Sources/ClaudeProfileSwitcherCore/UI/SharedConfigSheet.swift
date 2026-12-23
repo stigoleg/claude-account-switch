@@ -23,76 +23,62 @@ public struct SharedConfigSheet: View {
 
     public var body: some View {
         let contents = vm.sharedConfig.bundledContents()
-        VStack(alignment: .leading, spacing: 14) {
-            Text(isInstalled ? "Update Shared Claude Setup" : "Install Shared Claude Setup")
-                .font(.title2).bold()
-            Text("Gives “\(profile.name)” the curated Claude Code setup bundled with this app:")
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            VStack(alignment: .leading, spacing: 4) {
-                item("CLAUDE.md", "the shared operating model")
+        SheetLayout(
+            isInstalled ? "Update Shared Claude Setup" : "Add Shared Claude Setup",
+            message: isInstalled
+                ? "Updates every profile that uses the setup."
+                : "Gives Claude Code in “\(profile.name)” a ready-made setup.",
+            width: 520
+        ) {
+            Section {
+                item("Instructions", "How Claude communicates, plans and writes code")
                 item("Agents", contents.agents.joined(separator: ", "))
                 item("Skills", contents.skills.joined(separator: ", "))
-                item("Settings", "status line, fallback model and a hook that pins subagent models")
-            }
-            .font(.callout)
-
-            Text(
-                "Files are linked from \(vm.sharedConfig.deployedURL.path). settings.json is backed up before it changes, and other settings, hooks and profile-local skills are kept."
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Toggle("Bypass permission prompts (yolo)", isOn: $yolo)
-                Text(
-                    "Claude Code will run tools, edit files and execute commands without asking. Only enable on accounts and machines where you accept that."
+                item("Settings", "A status line, a fallback model and a fixed model for subagents")
+            } footer: {
+                footnote(
+                    "Your own skills, hooks and settings are kept, and settings.json is backed up first. The files are in \(vm.sharedConfig.deployedURL.tildePath)."
                 )
-                .font(.caption)
-                .foregroundStyle(yolo ? .orange : .secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.leading, 20)
             }
 
-            if vm.sharedConfig.jqURL() == nil {
-                Label(
-                    "jq was not found. The status line and the subagent model hook do nothing without it; install it with `brew install jq`.",
-                    systemImage: "exclamationmark.triangle.fill"
-                )
-                .font(.caption)
-                .foregroundStyle(.orange)
-                .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Toggle("Also install Anthropic document skills (docx, pptx, xlsx, pdf)", isOn: $documentSkills)
-                .disabled(vm.surfaces.cli == .notInstalled)
-
-            HStack {
-                Spacer()
-                Button("Cancel", role: .cancel, action: onDone)
-                    .keyboardShortcut(.cancelAction)
-                Button(isInstalled ? "Update" : "Install") {
-                    // Only an explicit change touches the permission keys.
-                    vm.installSharedConfig(
-                        profile, yolo: yolo == initialYolo ? nil : yolo, documentSkills: documentSkills)
-                    onDone()
+            Section {
+                Toggle(isOn: $documentSkills) {
+                    Text("Add Anthropic’s document skills")
+                    Text("For Word, PowerPoint, Excel and PDF.")
                 }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(vm.isSwitching)
+                .disabled(vm.surfaces.cli == .notInstalled)
+                Toggle(isOn: $yolo) {
+                    Text("No permission prompts")
+                    Text(
+                        "Claude Code edits files and runs commands in this profile without asking you first. Mistakes can delete or change your files."
+                    )
+                }
+                if vm.sharedConfig.jqURL() == nil {
+                    StatusLabel(
+                        "The status line and the subagent model need jq. Install it with “brew install jq”.",
+                        symbol: "exclamationmark.triangle.fill", color: .orange
+                    )
+                    .textSelection(.enabled)
+                }
             }
+        } buttons: {
+            Spacer()
+            Button("Cancel", role: .cancel, action: onDone)
+                .keyboardShortcut(.cancelAction)
+            Button(isInstalled ? "Update" : "Add") {
+                // Only an explicit change touches the permission keys.
+                vm.installSharedConfig(
+                    profile, yolo: yolo == initialYolo ? nil : yolo, documentSkills: documentSkills)
+                onDone()
+            }
+            .keyboardShortcut(.defaultAction)
+            .disabled(vm.isSwitching)
         }
-        .padding(20)
-        .frame(width: 520)
     }
 
     private func item(_ title: String, _ detail: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Image(systemName: "checkmark").foregroundStyle(.secondary).font(.caption)
-            Text(title).fontWeight(.medium)
-            Text(detail).foregroundStyle(.secondary)
+        LabeledContent(title) {
+            Text(detail).multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
         }
     }
 }

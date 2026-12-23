@@ -73,6 +73,120 @@ final class DispatcherIntegrationTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: harness.capture.path))
     }
 
+    // MARK: - claude started from inside a Claude session
+
+    func testNestedClaudeKeepsTheParentSessionsProfile() throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let active = Profile(name: "Active")
+        let parent = Profile(name: "Parent")
+        try prepareManifest(harness, profiles: [active, parent], active: active)
+
+        // Both the current marker and the plain "1" written up to 2.0.0.
+        for marker in ["1:1", "1"] {
+            let result = try runDispatcher(
+                harness, currentDirectory: harness.root, arguments: ["x"],
+                environment: [
+                    "CLAUDE_PROFILE_SWITCHER_DISPATCHED": marker,
+                    "CLAUDE_CONFIG_DIR": harness.cliDirectory(parent).path,
+                ])
+            XCTAssertEqual(result.status, 23, result.stderr)
+            XCTAssertTrue(
+                try String(contentsOf: harness.capture, encoding: .utf8)
+                    .hasPrefix(harness.cliDirectory(parent).path + "\n"))
+        }
+    }
+
+    func testNestedClaudeFollowsAProjectBinding() throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let parent = Profile(name: "Parent")
+        let bound = Profile(name: "Bound")
+        try prepareManifest(harness, profiles: [parent, bound], active: parent)
+        try "Bound\n".write(
+            to: harness.root.appendingPathComponent(".claude-profile"), atomically: true, encoding: .utf8)
+
+        let result = try runDispatcher(
+            harness, currentDirectory: harness.root, arguments: ["x"],
+            environment: [
+                "CLAUDE_PROFILE_SWITCHER_DISPATCHED": "1:1",
+                "CLAUDE_CONFIG_DIR": harness.cliDirectory(parent).path,
+            ])
+
+        XCTAssertEqual(result.status, 23, result.stderr)
+        XCTAssertTrue(
+            try String(contentsOf: harness.capture, encoding: .utf8)
+                .hasPrefix(harness.cliDirectory(bound).path + "\n"))
+    }
+
+    func testWrapperThatLeadsBackToTheDispatcherIsStopped() throws {
+        for call in ["exec claude", "claude"] {
+            let harness = try makeHarness()
+            defer { harness.cleanup() }
+            let profile = Profile(name: "Privat")
+            try prepareManifest(harness, profiles: [profile], active: profile)
+            let installed = try installDispatcher(harness)
+            try "#!/bin/sh\n\(call) \"$@\"\n".write(to: harness.fakeClaude, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: harness.fakeClaude.path)
+
+            let result = try runDispatcher(
+                harness, currentDirectory: harness.root, arguments: [], dispatcher: installed,
+                environment: ["PATH": installed.deletingLastPathComponent().path + ":/usr/bin:/bin"])
+
+            XCTAssertEqual(result.status, 78)
+            XCTAssertTrue(result.stderr.contains("recursively"), result.stderr)
+        }
+    }
+
+    // MARK: - Finding the real claude
+
+    func testMissingRecordedPathFallsBackToPATHWithoutFindingItself() throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let profile = Profile(name: "Privat")
+        try prepareManifest(
+            harness, profiles: [profile], active: profile,
+            realClaudePath: harness.root.appendingPathComponent("deleted-version/claude").path)
+        let installed = try installDispatcher(harness)
+        let bin = harness.root.appendingPathComponent("bin", isDirectory: true)
+        try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+        try fm.moveItem(at: harness.fakeClaude, to: bin.appendingPathComponent("claude"))
+
+        // argv[0] is a bare "claude", as when a shell starts it from PATH.
+        let result = try runDispatcher(
+            harness, currentDirectory: harness.root, arguments: ["-c", "claude hello"],
+            dispatcher: URL(fileURLWithPath: "/bin/sh"),
+            environment: ["PATH": "\(installed.deletingLastPathComponent().path):\(bin.path):/usr/bin:/bin"])
+
+        XCTAssertEqual(result.status, 23, result.stderr)
+        XCTAssertTrue(
+            try String(contentsOf: harness.capture, encoding: .utf8)
+                .hasPrefix(harness.cliDirectory(profile).path + "\n1\nhello\n"))
+    }
+
+    // MARK: - Profiles turned off
+
+    func testDisabledManifestRunsStockClaude() throws {
+        let harness = try makeHarness()
+        defer { harness.cleanup() }
+        let profile = Profile(name: "Privat")
+        try prepareManifest(harness, profiles: [profile], active: nil, disabled: true)
+        try "Privat".write(
+            to: harness.root.appendingPathComponent(".claude-profile"), atomically: true, encoding: .utf8)
+
+        let result = try runDispatcher(
+            harness, currentDirectory: harness.root, arguments: ["x"],
+            environment: ["CLAUDE_CONFIG_DIR": harness.cliDirectory(profile).path])
+        XCTAssertEqual(result.status, 23, result.stderr)
+        XCTAssertTrue(try String(contentsOf: harness.capture, encoding: .utf8).hasPrefix("\n1\nx\n"))
+
+        // A config directory the user chose themselves is left alone.
+        _ = try runDispatcher(
+            harness, currentDirectory: harness.root, arguments: ["x"],
+            environment: ["CLAUDE_CONFIG_DIR": "/own/choice"])
+        XCTAssertTrue(try String(contentsOf: harness.capture, encoding: .utf8).hasPrefix("/own/choice\n"))
+    }
+
     private struct Harness {
         let root: URL
         let home: URL
@@ -113,24 +227,35 @@ final class DispatcherIntegrationTests: XCTestCase {
             cleanup: cleanup)
     }
 
+    /// Copy the dispatcher to where the app installs it.
+    private func installDispatcher(_ harness: Harness) throws -> URL {
+        let url = harness.home.appendingPathComponent(".config/claude-profile-switcher/bin/claude")
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.copyItem(at: harness.dispatcher, to: url)
+        return url
+    }
+
     private func prepareManifest(
         _ harness: Harness,
         profiles: [Profile],
-        active: Profile
+        active: Profile?,
+        realClaudePath: String? = nil,
+        disabled: Bool? = nil
     ) throws {
         for profile in profiles {
             try fm.createDirectory(at: harness.cliDirectory(profile), withIntermediateDirectories: true)
         }
         let manifest = CLIProfileDispatcherManifest(
-            activeProfileID: active.id,
-            realClaudePath: harness.fakeClaude.path,
+            activeProfileID: active?.id,
+            realClaudePath: realClaudePath ?? harness.fakeClaude.path,
             profiles: profiles.map {
                 .init(
                     id: $0.id,
                     name: $0.name,
                     aliases: $0.aliases,
                     cliPath: harness.cliDirectory($0).path)
-            })
+            },
+            disabled: disabled)
         let url = harness.home.appendingPathComponent(".config/claude-profile-switcher/dispatcher.json")
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(manifest).write(to: url)
@@ -139,13 +264,17 @@ final class DispatcherIntegrationTests: XCTestCase {
     private func runDispatcher(
         _ harness: Harness,
         currentDirectory: URL,
-        arguments: [String]
+        arguments: [String],
+        dispatcher: URL? = nil,
+        environment: [String: String] = [:]
     ) throws -> (status: Int32, stderr: String) {
         let process = try dispatcherProcess(
             harness,
             currentDirectory: currentDirectory,
             capture: harness.capture,
-            arguments: arguments)
+            arguments: arguments,
+            dispatcher: dispatcher,
+            environment: environment)
         let stderr = process.standardError as! Pipe
         process.waitUntilExit()
         return (
@@ -158,17 +287,19 @@ final class DispatcherIntegrationTests: XCTestCase {
         _ harness: Harness,
         currentDirectory: URL,
         capture: URL,
-        arguments: [String]
+        arguments: [String],
+        dispatcher: URL? = nil,
+        environment: [String: String] = [:]
     ) throws -> Process {
         let process = Process()
-        process.executableURL = harness.dispatcher
+        process.executableURL = dispatcher ?? harness.dispatcher
         process.arguments = arguments
         process.currentDirectoryURL = currentDirectory
         process.environment = [
             "HOME": harness.home.path,
             "PATH": "/usr/bin:/bin",
             "CAPTURE": capture.path,
-        ]
+        ].merging(environment) { $1 }
         process.standardOutput = Pipe()
         process.standardError = Pipe()
         try process.run()

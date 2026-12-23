@@ -16,12 +16,16 @@ public struct LaunchAtLoginService {
         SMAppService.mainApp.status == .requiresApproval
     }
 
+    public func openSystemSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
     public func setEnabled(_ enabled: Bool) throws {
         if enabled {
             if SMAppService.mainApp.status == .enabled { return }
             try SMAppService.mainApp.register()
         } else {
-            if SMAppService.mainApp.status != .enabled { return }
+            guard isEnabled || requiresUserApproval else { return }
             try SMAppService.mainApp.unregister()
         }
     }

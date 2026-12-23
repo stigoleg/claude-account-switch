@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 public enum SyncStatus: Equatable, Sendable {
     case disabled
@@ -18,182 +19,150 @@ public enum SyncStatus: Equatable, Sendable {
 /// Deletions are represented as tombstones so a "deleted on Mac A" doesn't get
 /// resurrected by a stale entry from Mac B.
 ///
+/// **Never overwrites blindly**: every pass reads the cloud file, merges, and
+/// writes only when the file lacks something. A failed read ends the pass.
+///
 /// Uses the app's registered ubiquity container. The previous general
 /// CloudDocs file is read once for migration and preserved as a backup.
 @MainActor
+@Observable
 public final class ProfileSyncService {
-    private let store: ProfileStore
-    private let fm = FileManager.default
-    private var source: DispatchSourceFileSystemObject?
-    private var fileDescriptor: Int32 = -1
-    private var onChange: (() -> Void)?
-    private var isRunning = false
-    private let cloudDirectoryOverride: URL?
     public private(set) var status: SyncStatus = .disabled
+    /// Profiles deleted on another Mac that still have data here.
     public private(set) var pendingRemoteDeletions: Set<UUID> = []
+
+    @ObservationIgnored private let store: ProfileStore
+    @ObservationIgnored private let cloudDirectoryOverride: URL?
+    @ObservationIgnored private var onMerge: (() -> Void)?
+    @ObservationIgnored private var watcher: FolderWatcher?
+    @ObservationIgnored private var pass: Task<Void, Never>?
+    @ObservationIgnored private var needsAnotherPass = false
+    /// Changes when sync is stopped, so a slow iCloud answer that arrives
+    /// afterwards is ignored.
+    @ObservationIgnored private var session: UUID?
 
     public init(store: ProfileStore, cloudDirectory: URL? = nil) {
         self.store = store
         self.cloudDirectoryOverride = cloudDirectory
     }
 
-    private var ubiquityContainer: URL? {
-        fm.url(forUbiquityContainerIdentifier: "iCloud.com.stigole.ClaudeProfileSwitcher")
-    }
-
-    public var cloudDirectory: URL {
-        if let cloudDirectoryOverride { return cloudDirectoryOverride }
-        if let container = ubiquityContainer {
-            return container.appendingPathComponent("Documents/ClaudeProfileSwitcher", isDirectory: true)
-        }
-        // This value is only diagnostic when the registered container is
-        // unavailable; iCloudDriveAvailable stays false and start() fails.
-        return legacyCloudDirectory
-    }
-
-    public var legacyCloudDirectory: URL {
-        URL(fileURLWithPath: NSHomeDirectory())
-            .appendingPathComponent(
-                "Library/Mobile Documents/com~apple~CloudDocs/ClaudeProfileSwitcher", isDirectory: true)
-    }
-
-    public var cloudFileURL: URL {
-        cloudDirectory.appendingPathComponent("profiles.json")
-    }
-
-    public var iCloudDriveAvailable: Bool {
-        if cloudDirectoryOverride != nil {
-            return fm.fileExists(atPath: cloudDirectory.deletingLastPathComponent().path)
-        }
-        return fm.ubiquityIdentityToken != nil && ubiquityContainer != nil
-    }
-
-    /// Begin mirroring. Performs an initial merge with whatever is in the
-    /// cloud, writes the local state out, and starts watching for remote
-    /// updates.
-    public func start(onMerge: @escaping () -> Void) throws {
-        guard !isRunning else { return }
-        guard iCloudDriveAvailable else {
-            status = .offline("the registered iCloud container is unavailable")
-            throw SyncError.unavailable
-        }
-        self.onChange = onMerge
+    /// Begin mirroring. Returns at once; `status` tells how it goes. When
+    /// iCloud is unavailable, `syncNow` tries again later.
+    public func start(onMerge: @escaping () -> Void) {
+        guard session == nil else { return }
+        session = UUID()
+        self.onMerge = onMerge
         status = .syncing
-
-        try fm.createDirectory(at: cloudDirectory, withIntermediateDirectories: true)
-        try migrateLegacyFileIfNeeded()
-
-        // Initial merge: pull from cloud first so we don't blow over any
-        // updates made on another Mac.
-        if fm.fileExists(atPath: cloudFileURL.path) {
-            mergeFromCloud()
-        }
-        // Then push current local state.
-        writeLocalToCloud()
-        try startWatching()
-        isRunning = true
-        status = .current(.now)
+        syncNow()
     }
 
     public func stop() {
-        source?.cancel()
-        source = nil
-        if fileDescriptor >= 0 {
-            close(fileDescriptor)
-            fileDescriptor = -1
-        }
-        onChange = nil
-        isRunning = false
+        session = nil
+        pass?.cancel()
+        pass = nil
+        needsAnotherPass = false
+        watcher?.cancel()
+        watcher = nil
+        onMerge = nil
         status = .disabled
     }
 
-    /// Called by `ProfileStore.didPersist` so any local mutation pushes to
-    /// the cloud. No-op when sync is disabled.
-    public func localDidChange() {
-        guard isRunning else { return }
-        writeLocalToCloud()
-    }
+    /// Called by `ProfileStore.didPersist` so any local mutation reaches the
+    /// cloud. No-op when sync is disabled.
+    public func localDidChange() { syncNow() }
 
     public func resolvePendingRemoteDeletion(for profileID: UUID) {
         pendingRemoteDeletions.remove(profileID)
-        localDidChange()
+        syncNow()
+    }
+
+    public func syncNow() {
+        guard let session else { return }
+        guard pass == nil else {
+            needsAnotherPass = true
+            return
+        }
+        pass = Task { [weak self] in
+            repeat {
+                self?.needsAnotherPass = false
+                await self?.runPass(session)
+            } while self?.session == session && self?.needsAnotherPass == true
+            if self?.session == session { self?.pass = nil }
+        }
+    }
+
+    func waitUntilIdle() async {
+        while let pass { await pass.value }
     }
 
     // MARK: - Private
 
-    private func startWatching() throws {
-        // Watch the parent directory. Atomic writes replace the file inode; a
-        // watcher attached to the old file silently stops receiving updates.
-        let fd = open(cloudDirectory.path, O_EVTONLY)
-        guard fd >= 0 else { throw SyncError.cannotWatch }
-        self.fileDescriptor = fd
+    private func runPass(_ session: UUID) async {
+        do {
+            guard !store.requiresMetadataRecovery else { throw ProfileStoreError.recoveryRequired }
+            let override = cloudDirectoryOverride
+            let file = try await Self.inBackground { try CloudFile.locate(override: override) }
+            guard self.session == session else { return }
+            if watcher?.isValid != true {
+                watcher?.cancel()
+                watcher = FolderWatcher(file.directory) { [weak self] in self?.syncNow() }
+                guard watcher != nil else { throw SyncError.cannotWatch }
+            }
 
-        let src = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .extend, .rename, .delete],
-            queue: .main
-        )
-        src.setEventHandler { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.mergeFromCloud()
-                self?.onChange?()
+            let remote = try await Self.inBackground { try file.read() }
+            guard self.session == session else { return }
+            let merged = try merge(remote)
+            if remote.map(merged.hasSameContents) != true {
+                try await Self.inBackground { try file.write(merged) }
+                guard self.session == session else { return }
+            }
+            status = .current(.now)
+        } catch {
+            guard self.session == session else { return }
+            if case SyncError.unavailable = error {
+                status = .offline(error.localizedDescription)
+            } else {
+                status = .failed(error.localizedDescription)
             }
         }
-        src.resume()
-        self.source = src
     }
 
-    private func writeLocalToCloud() {
-        let snapshot = LocalSnapshot(
-            profiles: store.profiles,
-            tombstones: store.tombstones,
-            tombstoneRevisions: store.tombstoneRevisions
-        )
-        do {
-            let data = try JSONEncoder.iso.encode(snapshot)
-            try fm.createDirectory(at: cloudDirectory, withIntermediateDirectories: true)
-            try coordinatedWrite(data, to: cloudFileURL)
-            status = .current(.now)
-        } catch {
-            status = .failed(error.localizedDescription)
-        }
-    }
+    /// Bring the local list up to date and return what the cloud should hold.
+    private func merge(_ remote: Snapshot?) throws -> Snapshot {
+        let local = Snapshot(
+            profiles: store.profiles, tombstones: store.tombstones, tombstoneRevisions: store.tombstoneRevisions)
+        let result = Self.merge(
+            localProfiles: local.profiles,
+            localTombstones: local.tombstones,
+            remoteProfiles: remote?.profiles ?? [],
+            remoteTombstones: remote?.tombstones ?? [:],
+            localTombstoneRevisions: local.tombstoneRevisions,
+            remoteTombstoneRevisions: remote?.tombstoneRevisions ?? [:])
+        let merged = Snapshot(
+            profiles: result.profiles, tombstones: result.tombstones, tombstoneRevisions: result.tombstoneRevisions)
 
-    private func mergeFromCloud() {
-        guard fm.fileExists(atPath: cloudFileURL.path) else { return }
-        let remote: LocalSnapshot
-        do {
-            let data = try coordinatedRead(from: cloudFileURL)
-            guard !data.isEmpty else { return }
-            remote = try JSONDecoder.iso.decode(LocalSnapshot.self, from: data)
-        } catch {
-            status = .failed("Could not read iCloud profile metadata: \(error.localizedDescription)")
-            return
-        }
-
-        let merged = Self.merge(
-            localProfiles: store.profiles,
-            localTombstones: store.tombstones,
-            remoteProfiles: remote.profiles,
-            remoteTombstones: remote.tombstones,
-            localTombstoneRevisions: store.tombstoneRevisions,
-            remoteTombstoneRevisions: remote.tombstoneRevisions
-        )
-        var protectedProfiles = merged.profiles
-        let mergedIDs = Set(merged.profiles.map(\.id))
-        for local in store.profiles where !mergedIDs.contains(local.id) {
-            pendingRemoteDeletions.insert(local.id)
-            protectedProfiles.append(local)
-        }
-        protectedProfiles.sort { $0.createdAt < $1.createdAt }
-        do {
+        // A deletion on another Mac never removes data here by itself.
+        let kept = Set(merged.profiles.map(\.id))
+        let deletedElsewhere = local.profiles.filter { !kept.contains($0.id) }
+        pendingRemoteDeletions = Set(deletedElsewhere.map(\.id))
+        var updated = merged
+        updated.profiles = (merged.profiles + deletedElsewhere).sorted { $0.createdAt < $1.createdAt }
+        if !updated.hasSameContents(as: local) {
             try store.replaceFromSyncThrowing(
-                profiles: protectedProfiles,
-                tombstones: merged.tombstones,
-                tombstoneRevisions: merged.tombstoneRevisions)
-            status = .current(.now)
-        } catch {
-            status = .failed("Could not persist merged iCloud metadata: \(error.localizedDescription)")
+                profiles: updated.profiles,
+                tombstones: updated.tombstones,
+                tombstoneRevisions: updated.tombstoneRevisions)
+            onMerge?()
+        }
+        return merged
+    }
+
+    /// iCloud calls can block for as long as a download takes.
+    private nonisolated static func inBackground<T: Sendable>(
+        _ work: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async { continuation.resume(with: Result(catching: work)) }
         }
     }
 
@@ -257,15 +226,7 @@ public final class ProfileSyncService {
                 if deletionWins { continue }
             }
             if let local = localById[remoteProfile.id] {
-                let remoteWins: Bool
-                if remoteProfile.revision != .legacy || local.revision != .legacy {
-                    remoteWins = remoteProfile.revision > local.revision
-                } else {
-                    remoteWins = remoteProfile.updatedAt > local.updatedAt
-                }
-                if remoteWins {
-                    localById[remoteProfile.id] = remoteProfile
-                }
+                if isNewer(remoteProfile, than: local) { localById[remoteProfile.id] = remoteProfile }
             } else {
                 localById[remoteProfile.id] = remoteProfile
             }
@@ -275,7 +236,20 @@ public final class ProfileSyncService {
         return (Array(merged), tombstones, tombstoneRevisions)
     }
 
-    private struct LocalSnapshot: Codable {
+    /// By revision, then by when it was changed. The rest only makes sure that
+    /// two Macs with different versions agree on one, instead of overwriting
+    /// each other for ever. Dates are compared the way the file stores them.
+    private nonisolated static func isNewer(_ a: Profile, than b: Profile) -> Bool {
+        func order(_ profile: Profile) -> (ProfileRevision, Int, String, String, String, Int) {
+            (
+                profile.revision, Int(profile.updatedAt.timeIntervalSince1970), profile.name, profile.colorHex,
+                profile.aliases.joined(separator: "\n"), Int(profile.createdAt.timeIntervalSince1970)
+            )
+        }
+        return order(a) > order(b)
+    }
+
+    struct Snapshot: Codable, Sendable {
         var profiles: [Profile]
         var tombstones: [UUID: Date]
         var tombstoneRevisions: [UUID: ProfileRevision]
@@ -321,61 +295,105 @@ public final class ProfileSyncService {
                 uniqueKeysWithValues: tombstoneRevisions.map { ($0.key.uuidString, $0.value) })
             try c.encode(revisionStrings, forKey: .tombstoneRevisions)
         }
+
+        /// Equal for equal contents, whatever order the profiles are in and
+        /// however precise the dates in memory are.
+        func hasSameContents(as other: Snapshot) -> Bool {
+            func canonical(_ snapshot: Snapshot) -> Data? {
+                var sorted = snapshot
+                sorted.profiles.sort { $0.id.uuidString < $1.id.uuidString }
+                return try? JSONEncoder.iso.encode(sorted)
+            }
+            return canonical(self) == canonical(other)
+        }
     }
 
     public enum SyncError: LocalizedError {
         case unavailable
         case cannotWatch
+        case unreadable(String)
 
         public var errorDescription: String? {
             switch self {
             case .unavailable:
                 return
                     "iCloud Drive is not available on this Mac. Turn it on in System Settings → [Your Name] → iCloud."
-            case .cannotWatch: return "Couldn't open the iCloud Drive file for watching."
+            case .cannotWatch: return "Couldn’t open the iCloud Drive folder for watching."
+            case .unreadable(let message):
+                return "The list of profiles in iCloud could not be read, so nothing was uploaded. \(message)"
             }
         }
     }
+}
 
-    private func coordinatedRead(from url: URL) throws -> Data {
-        var coordinationError: NSError?
-        var result: Result<Data, Error>?
-        NSFileCoordinator().coordinate(
-            readingItemAt: url,
-            options: [],
-            error: &coordinationError
-        ) { coordinatedURL in
-            result = Result { try Data(contentsOf: coordinatedURL) }
+/// The shared file in iCloud Drive. Every call can block; keep it off the main
+/// actor.
+private struct CloudFile: Sendable {
+    let directory: URL
+    private var url: URL { directory.appendingPathComponent("profiles.json") }
+
+    static func locate(override: URL?) throws -> CloudFile {
+        let fm = FileManager.default
+        if let override {
+            guard fm.fileExists(atPath: override.deletingLastPathComponent().path) else {
+                throw ProfileSyncService.SyncError.unavailable
+            }
+            try fm.createDirectory(at: override, withIntermediateDirectories: true)
+            return CloudFile(directory: override)
         }
-        if let coordinationError { throw coordinationError }
-        guard let result else { throw SyncError.cannotWatch }
-        return try result.get()
+        guard fm.ubiquityIdentityToken != nil,
+            let container = fm.url(forUbiquityContainerIdentifier: "iCloud.com.stigole.ClaudeProfileSwitcher")
+        else { throw ProfileSyncService.SyncError.unavailable }
+        let file = CloudFile(
+            directory: container.appendingPathComponent("Documents/ClaudeProfileSwitcher", isDirectory: true))
+        try fm.createDirectory(at: file.directory, withIntermediateDirectories: true)
+        try file.migrateLegacyFileIfNeeded()
+        return file
     }
 
-    private func coordinatedWrite(_ data: Data, to url: URL) throws {
+    /// nil when no Mac has uploaded anything yet.
+    func read() throws -> ProfileSyncService.Snapshot? {
+        guard exists else { return nil }
+        do {
+            var coordinationError: NSError?
+            var result: Result<Data, Error> = .failure(CocoaError(.fileReadUnknown))
+            NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { url in
+                result = Result { try Data(contentsOf: url) }
+            }
+            if let coordinationError { throw coordinationError }
+            let data = try result.get()
+            return data.isEmpty ? nil : try JSONDecoder.iso.decode(ProfileSyncService.Snapshot.self, from: data)
+        } catch {
+            throw ProfileSyncService.SyncError.unreadable(error.localizedDescription)
+        }
+    }
+
+    func write(_ snapshot: ProfileSyncService.Snapshot) throws {
+        let data = try JSONEncoder.iso.encode(snapshot)
         var coordinationError: NSError?
-        var writeError: Error?
-        NSFileCoordinator().coordinate(
-            writingItemAt: url,
-            options: .forReplacing,
-            error: &coordinationError
-        ) { coordinatedURL in
-            do { try data.write(to: coordinatedURL, options: .atomic) } catch { writeError = error }
+        var result: Result<Void, Error> = .success(())
+        NSFileCoordinator().coordinate(writingItemAt: url, options: .forReplacing, error: &coordinationError) { url in
+            result = Result { try data.write(to: url, options: .atomic) }
         }
         if let coordinationError { throw coordinationError }
-        if let writeError { throw writeError }
+        try result.get()
+    }
+
+    /// A file that is still only in the cloud shows up as a placeholder.
+    private var exists: Bool {
+        ["profiles.json", ".profiles.json.icloud"].contains {
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path)
+        }
     }
 
     private func migrateLegacyFileIfNeeded() throws {
-        guard cloudDirectoryOverride == nil,
-            cloudDirectory.standardizedFileURL != legacyCloudDirectory.standardizedFileURL
-        else { return }
-        let oldFile = legacyCloudDirectory.appendingPathComponent("profiles.json")
-        guard fm.fileExists(atPath: oldFile.path), !fm.fileExists(atPath: cloudFileURL.path) else { return }
-        try fm.copyItem(at: oldFile, to: cloudFileURL)
-        let preserved = legacyCloudDirectory.appendingPathComponent("profiles.pre-v2-migrated.json")
-        if !fm.fileExists(atPath: preserved.path) {
-            try fm.copyItem(at: oldFile, to: preserved)
-        }
+        let fm = FileManager.default
+        let legacy = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(
+            "Library/Mobile Documents/com~apple~CloudDocs/ClaudeProfileSwitcher", isDirectory: true)
+        let old = legacy.appendingPathComponent("profiles.json")
+        guard fm.fileExists(atPath: old.path), !exists else { return }
+        try fm.copyItem(at: old, to: url)
+        let preserved = legacy.appendingPathComponent("profiles.pre-v2-migrated.json")
+        if !fm.fileExists(atPath: preserved.path) { try fm.copyItem(at: old, to: preserved) }
     }
 }

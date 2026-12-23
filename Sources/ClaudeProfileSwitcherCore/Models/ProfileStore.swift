@@ -65,9 +65,24 @@ public final class ProfileStore {
     /// save. The view model surfaces this through `lastError` so users see
     /// persistent failures (e.g. disk full, permissions) instead of NSLog.
     public private(set) var lastPersistError: String?
-    /// Set when both the primary and previous metadata snapshots are invalid.
-    /// Mutating methods refuse to overwrite either file until recovery.
-    public private(set) var requiresMetadataRecovery = false
+    /// Why the profile list could not be read normally. Mutating methods refuse
+    /// to overwrite any file until `recoverMetadataThrowing` has run.
+    public private(set) var metadataProblem: MetadataProblem?
+    public var requiresMetadataRecovery: Bool { metadataProblem != nil }
+
+    public enum MetadataProblem: Equatable, Sendable {
+        /// `profiles.json` is unreadable or gone. `hasPrevious`: the snapshot
+        /// from before the last change was loaded instead.
+        case damaged(hasPrevious: Bool)
+        /// Written by a newer version of the app; replacing it would lose data.
+        case newerVersion
+        case storageUnavailable
+
+        public var isRepairable: Bool {
+            if case .damaged = self { return true }
+            return false
+        }
+    }
 
     public var activeProfile: Profile? {
         guard let id = activeProfileID else { return nil }
@@ -154,41 +169,122 @@ public final class ProfileStore {
         do {
             try ensureSupportDirectoriesThrowing()
         } catch {
-            requiresMetadataRecovery = true
+            metadataProblem = .storageUnavailable
             lastPersistError = "Could not prepare profile storage: \(error.localizedDescription)"
             return
         }
-        guard FileManager.default.fileExists(atPath: profilesFileURL.path) else {
-            profiles = []
-            activeProfileID = nil
-            disabledProfileID = nil
-            tombstones = [:]
-            tombstoneRevisions = [:]
-            requiresMetadataRecovery = false
+        let fm = FileManager.default
+        let hasPrimary = fm.fileExists(atPath: profilesFileURL.path)
+        let hasPrevious = fm.fileExists(atPath: previousProfilesFileURL.path)
+        if !hasPrimary, !hasPrevious, profileFoldersOnDisk().isEmpty {
+            clearInMemory()
+            metadataProblem = nil
             return
         }
         do {
             try apply(fileAt: profilesFileURL)
-            requiresMetadataRecovery = false
+            metadataProblem = nil
             lastPersistError = nil
+            return
+        } catch ProfileStoreError.unsupportedSchema(let version) {
+            clearInMemory()
+            metadataProblem = .newerVersion
+            lastPersistError = ProfileStoreError.unsupportedSchema(version).localizedDescription
+            return
         } catch {
             NSLog("ProfileStore.load failed: \(error)")
-            do {
-                try apply(fileAt: previousProfilesFileURL)
-                requiresMetadataRecovery = true
-                lastPersistError =
-                    "profiles.json is damaged. The previous valid snapshot was loaded read-only; repair metadata before making changes."
-            } catch {
-                profiles = []
-                activeProfileID = nil
-                disabledProfileID = nil
-                tombstones = [:]
-                tombstoneRevisions = [:]
-                requiresMetadataRecovery = true
-                lastPersistError =
-                    "Both profiles.json and profiles.json.prev are unreadable. The files were preserved; recovery is required."
-            }
         }
+        do {
+            try apply(fileAt: previousProfilesFileURL)
+            metadataProblem = .damaged(hasPrevious: true)
+        } catch {
+            clearInMemory()
+            metadataProblem = .damaged(hasPrevious: false)
+        }
+        lastPersistError =
+            "The list of profiles is \(hasPrimary ? "damaged" : "missing"). Nothing was deleted. Open Diagnose & Repair to restore it."
+    }
+
+    private func clearInMemory() {
+        profiles = []
+        activeProfileID = nil
+        disabledProfileID = nil
+        tombstones = [:]
+        tombstoneRevisions = [:]
+    }
+
+    /// Folders under `profiles/` that hold profile data, oldest first.
+    private func profileFoldersOnDisk() -> [(id: UUID, createdAt: Date)] {
+        let fm = FileManager.default
+        let names = (try? fm.contentsOfDirectory(atPath: profilesDirectory.path)) ?? []
+        return names.compactMap { name in
+            let folder = profilesDirectory.appendingPathComponent(name, isDirectory: true)
+            guard let id = UUID(uuidString: name),
+                ["cli", "desktop"].contains(where: {
+                    fm.fileExists(atPath: folder.appendingPathComponent($0).path)
+                })
+            else { return nil }
+            let created = (try? fm.attributesOfItem(atPath: folder.path))?[.creationDate] as? Date
+            return (id, created ?? .now)
+        }.sorted { $0.createdAt < $1.createdAt }
+    }
+
+    /// Restore a damaged or missing profile list from the previous snapshot and
+    /// the profile folders on disk. Unreadable files are renamed, never deleted.
+    /// `activeOnDisk` is the profile Claude Desktop's folder belongs to.
+    public func recoverMetadataThrowing(activeOnDisk: UUID?) throws {
+        guard let problem = metadataProblem, problem.isRepairable else {
+            throw ProfileStoreError.recoveryRequired
+        }
+        let fm = FileManager.default
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let suffix = "damaged-\(formatter.string(from: .now))-\(UUID().uuidString.prefix(4))"
+        var unreadable = [profilesFileURL]
+        if problem == .damaged(hasPrevious: false) { unreadable.append(previousProfilesFileURL) }
+
+        // The previous snapshot can miss the newest profile; its folder is there.
+        // Its name is a guess, so anything iCloud knows about it is newer.
+        let known = Set(profiles.map(\.id))
+        for folder in profileFoldersOnDisk() where !known.contains(folder.id) && tombstones[folder.id] == nil {
+            profiles.append(
+                Profile(
+                    id: folder.id, name: unusedName("Recovered profile"), colorHex: unusedColor(),
+                    createdAt: folder.createdAt, updatedAt: .distantPast, revision: .legacy))
+        }
+        if let activeOnDisk, profiles.contains(where: { $0.id == activeOnDisk }) {
+            activeProfileID = activeOnDisk
+            disabledProfileID = nil
+        } else if let active = activeProfile, !fm.fileExists(atPath: cliDirectory(active).path) {
+            // Profiles were turned off after this snapshot was written.
+            disabledProfileID = active.id
+            activeProfileID = nil
+        }
+        for url in unreadable where fm.fileExists(atPath: url.path) {
+            try fm.moveItem(at: url, to: url.appendingPathExtension(suffix))
+        }
+        metadataProblem = nil
+        do {
+            try saveThrowing()
+        } catch {
+            metadataProblem = problem
+            throw error
+        }
+        didPersist?()
+    }
+
+    /// A color no other profile has, so that they are easy to tell apart.
+    func unusedColor() -> String {
+        let used = Set(profiles.map(\.colorHex))
+        return Profile.defaultColors.first { !used.contains($0) } ?? Profile.defaultColors[0]
+    }
+
+    /// `base`, or `base 2`, `base 3`… when that name is taken.
+    public func unusedName(_ base: String) -> String {
+        let taken = Set(profiles.flatMap { [$0.name] + $0.aliases }.map { $0.lowercased() })
+        return ([base] + (2...).lazy.prefix(1000).map { "\(base) \($0)" }).first { !taken.contains($0.lowercased()) }
+            ?? "\(base) \(UUID().uuidString.prefix(8))"
     }
 
     public func save() {
@@ -235,7 +331,7 @@ public final class ProfileStore {
             }
             lastPersistError = nil
         } catch {
-            let msg = "Couldn't save profiles.json: \(error.localizedDescription)"
+            let msg = "Couldn’t save profiles.json: \(error.localizedDescription)"
             lastPersistError = msg
             throw ProfileStoreError.persistenceFailed(msg)
         }
@@ -587,7 +683,8 @@ public enum ProfileStoreError: LocalizedError {
         case .recoveryRequired:
             return "Profile metadata requires recovery; refusing to overwrite the preserved files."
         case .unsupportedSchema(let version):
-            return "profiles.json uses unsupported schema version \(version)."
+            return
+                "The list of profiles was written by a newer version of Claude Profile Switcher (format \(version)). Update the app to use it."
         case .persistenceFailed(let message):
             return message
         }

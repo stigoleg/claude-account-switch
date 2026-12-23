@@ -48,4 +48,55 @@ final class ClaudeCodeRunnerTests: XCTestCase {
             XCTAssertEqual(error, .timedOut)
         }
     }
+
+    private func makeClaude(_ script: String, in root: URL) throws -> URL {
+        let executable = root.appendingPathComponent("claude")
+        try ("#!/bin/sh\n" + script + "\n").write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        return executable
+    }
+
+    /// `claude auth status` exits with 1 when signed out.
+    func testSignedOutStatusIsReadDespiteExitCodeOne() async throws {
+        let (root, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let claude = try makeClaude(#"echo '{"loggedIn":false,"authMethod":"none"}'; exit 1"#, in: root)
+
+        let status = try await ClaudeCodeRunner(candidates: [claude], timeout: 10).authStatus(configDirectory: root)
+        XCTAssertFalse(status.loggedIn)
+    }
+
+    func testFailureWithoutJSONIsStillAnError() async throws {
+        let (root, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let claude = try makeClaude("echo broken >&2; exit 3", in: root)
+        do {
+            _ = try await ClaudeCodeRunner(candidates: [claude], timeout: 10).authStatus(configDirectory: root)
+            XCTFail("expected failure")
+        } catch let error as ClaudeCodeRunnerError {
+            XCTAssertEqual(error, .failed(3, "broken"))
+        }
+    }
+
+    func testOutputLargerThanThePipeBufferDoesNotHang() async throws {
+        let (root, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let claude = try makeClaude(
+            "head -c 300000 /dev/zero | tr '\\0' x >&2; head -c 300000 /dev/zero | tr '\\0' y", in: root)
+
+        let output = try await Subprocess.runInBackground(claude, [], timeout: 20)
+        XCTAssertFalse(output.timedOut)
+        XCTAssertEqual(output.stdout.count, 300_000)
+        XCTAssertEqual(output.stderr.count, 300_000)
+    }
+
+    func testBackgroundChildHoldingThePipeDoesNotHang() async throws {
+        let (root, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let claude = try makeClaude("sleep 5 & echo done", in: root)
+        let started = Date()
+        let output = try await Subprocess.runInBackground(claude, [], timeout: 20)
+        XCTAssertEqual(output.stdout, Data("done\n".utf8))
+        XCTAssertLessThan(Date().timeIntervalSince(started), 4)
+    }
 }

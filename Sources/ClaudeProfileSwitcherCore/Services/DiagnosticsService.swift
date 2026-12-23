@@ -21,6 +21,12 @@ public enum RepairAction: Codable, Equatable, Hashable, Sendable {
     /// The one-time v2 layout migration. GUI-only: it has its own sheet.
     case runMigration
     case recoverLayout
+    /// Restore a damaged list of profiles from its backup and the folders on disk.
+    case restoreProfileList
+    /// Match the active profile and Claude Desktop's folder again.
+    case useCurrentDesktop
+    /// Point a profile's plugins to its own folder again.
+    case relinkPlugins(profileID: UUID)
     /// Rename a Desktop VM folder into `<support>/repairs/…`. Never deletes.
     case moveAside(URL, profileID: UUID?)
     case reinstallShellIntegration
@@ -35,25 +41,31 @@ public enum RepairAction: Codable, Equatable, Hashable, Sendable {
     /// Repairs that can run unattended ("Fix all", `--doctor --fix`).
     public var isSafe: Bool {
         switch self {
-        case .moveAside, .reinstallShellIntegration, .sweepTempLinks: return true
-        case .runMigration, .recoverLayout, .installSharedConfig, .overwriteSharedConfig: return false
+        case .moveAside, .reinstallShellIntegration, .sweepTempLinks, .relinkPlugins: return true
+        case .runMigration, .recoverLayout, .restoreProfileList, .useCurrentDesktop, .installSharedConfig,
+            .overwriteSharedConfig:
+            return false
         }
     }
 
-    /// Repairs that need the menu bar app (Manage Profiles or Diagnose & Repair).
+    /// Repairs that need the menu bar app (Settings or Diagnose & Repair).
     public var needsApp: Bool {
         switch self {
-        case .runMigration, .installSharedConfig, .overwriteSharedConfig: return true
-        case .moveAside, .reinstallShellIntegration, .sweepTempLinks, .recoverLayout: return false
+        case .runMigration, .restoreProfileList, .useCurrentDesktop, .installSharedConfig, .overwriteSharedConfig:
+            return true
+        case .moveAside, .reinstallShellIntegration, .sweepTempLinks, .recoverLayout, .relinkPlugins: return false
         }
     }
 
     public var title: String {
         switch self {
-        case .runMigration: return "Migrate…"
-        case .recoverLayout: return "Recover Layout"
+        case .runMigration: return "Set Up…"
+        case .recoverLayout: return "Finish or Undo"
+        case .restoreProfileList: return "Restore Profile List…"
+        case .useCurrentDesktop: return "Use Current Claude Folder…"
+        case .relinkPlugins: return "Repair Plugin Paths"
         case .moveAside: return "Move Aside…"
-        case .reinstallShellIntegration: return "Reinstall Shell Integration"
+        case .reinstallShellIntegration: return "Repair Terminal Setup"
         case .sweepTempLinks: return "Remove Stale Links"
         case .installSharedConfig(_, let overwriteLocalEdits):
             return overwriteLocalEdits ? "Overwrite Edits and Reinstall…" : "Reinstall Shared Setup…"
@@ -99,9 +111,9 @@ public enum DiagnosticsError: LocalizedError, Equatable {
         case .desktopRunning:
             return "Quit Claude Desktop before moving its VM files aside. Nothing was changed."
         case .migrationIsInteractive:
-            return "The layout migration runs from Manage Profiles in the menu bar app."
+            return "Setup runs from Settings in the menu bar app."
         case .notMovable(let path):
-            return "Refusing to move \(path): only Claude Desktop's claude-code-vm and vm_bundles folders can be moved."
+            return "Refusing to move \(path): only Claude Desktop’s claude-code-vm and vm_bundles folders can be moved."
         case .moveFailed(let message):
             return "Could not move the folder aside: \(message)"
         case .sharedConfigUnavailable:
@@ -193,14 +205,38 @@ public final class DiagnosticsService {
 
     // MARK: - Run
 
-    /// Every check, in report order. Add new checks here.
-    private var checks: [() -> [DiagnosticFinding]] {
-        [checkPathChain, checkLayoutHealth, checkVMTrees, checkShellIntegration, checkTempLinks, checkSharedConfig]
-    }
-
     /// Strictly read-only.
     public func run() -> [DiagnosticFinding] {
-        checks.flatMap { $0() }
+        run(signatureValid: shellIntegration.dispatcherSignatureValid())
+    }
+
+    /// The same report without blocking the main actor on `codesign`.
+    public func runInBackground() async -> [DiagnosticFinding] {
+        run(signatureValid: await shellIntegration.verifyDispatcherSignature())
+    }
+
+    private func run(signatureValid: Bool) -> [DiagnosticFinding] {
+        checkPathChain() + checkLayoutHealth() + checkVMTrees()
+            + checkShellIntegration(signatureValid: signatureValid) + checkPlugins() + checkTempLinks()
+            + checkSharedConfig()
+    }
+
+    // MARK: - Plugins
+
+    private func checkPlugins() -> [DiagnosticFinding] {
+        store.profiles.compactMap { profile in
+            let broken = PluginPaths.brokenCount(in: store.cliDirectory(profile))
+            guard broken > 0 else { return nil }
+            return DiagnosticFinding(
+                id: "plugins.\(profile.id.uuidString)",
+                severity: .warning,
+                title: "Claude Code plugins point to a folder that is gone (profile “\(profile.name)”)",
+                detail: """
+                    \(counted(broken, "plugin path")) still use the folder from before the profile was created or copied. The \
+                    plugins are installed in this profile, so the repair only corrects the paths.
+                    """,
+                repair: .relinkPlugins(profileID: profile.id))
+        }
     }
 
     // MARK: - Path chain
@@ -227,7 +263,7 @@ public final class DiagnosticsService {
                     DiagnosticFinding(
                         id: "path.desktop",
                         severity: .error,
-                        title: "Claude Desktop's folder is a symlink",
+                        title: "Claude Desktop’s folder is a symlink",
                         detail: """
                             \(url.path) → \(target)
                             This is the legacy v1 layout. Cowork's VM cannot open files through symlinks and fails \
@@ -252,7 +288,7 @@ public final class DiagnosticsService {
                 DiagnosticFinding(
                     id: "path.ok",
                     severity: .ok,
-                    title: "No symlinks in Claude Desktop's path",
+                    title: "No symlinks in Claude Desktop’s path",
                     detail: desktop.path))
         }
         return findings
@@ -261,14 +297,22 @@ public final class DiagnosticsService {
     // MARK: - Layout
 
     private func checkLayoutHealth() -> [DiagnosticFinding] {
-        let health = manager.layout.health(activeProfileID: store.activeProfileID, profiles: store.profiles)
-        switch health {
+        if let problem = store.metadataProblem { return [metadataFinding(problem)] }
+        switch manager.layoutHealth {
+        case .turnedOff:
+            return [
+                DiagnosticFinding(
+                    id: "layout.off",
+                    severity: .ok,
+                    title: "Profiles are turned off",
+                    detail: "Claude uses its standard folders. Turn profiles on again in Settings.")
+            ]
         case .healthy:
             return [
                 DiagnosticFinding(
                     id: "layout.ok",
                     severity: .ok,
-                    title: "Profile layout healthy",
+                    title: "Profiles are in order",
                     detail: "Claude Desktop uses a real folder for the active profile.")
             ]
         case .migrationRequired:
@@ -279,32 +323,82 @@ public final class DiagnosticsService {
                 DiagnosticFinding(
                     id: "layout.migration",
                     severity: legacyCLI ? .error : .warning,
-                    title: legacyCLI ? "Legacy symlink layout for Claude Code" : "Profiles are not set up yet",
+                    title: legacyCLI ? "Profiles from version 1 must be updated" : "Profiles are not set up yet",
                     detail: legacyCLI
-                        ? "\(manager.cliCanonicalPath.path) is a symlink. Run the v2 migration."
-                        : "Run the one-time migration from Manage Profiles to start using profiles.",
+                        ? "\(manager.cliCanonicalPath.path) is still a symbolic link."
+                        : "Finish setup to start using profiles.",
                     repair: .runMigration)
             ]
         case .recoveryRequired(let detail):
-            let journal = (manager.layout as? ProfileLayoutService)?.journalURL
-            let interrupted = journal.map { fm.fileExists(atPath: $0.path) } ?? false
+            if manager.layout.hasPendingOperation() {
+                return [
+                    DiagnosticFinding(
+                        id: "layout.recovery",
+                        severity: .error,
+                        title: "A profile switch was interrupted",
+                        detail: "\(detail). Recovery finishes or rolls back the interrupted operation.",
+                        repair: .recoverLayout)
+                ]
+            }
             return [
                 DiagnosticFinding(
                     id: "layout.recovery",
                     severity: .error,
-                    title: interrupted ? "A profile switch was interrupted" : "Profile layout needs recovery",
-                    detail: interrupted
-                        ? "\(detail). Recovery finishes or rolls back the interrupted operation."
-                        : "\(detail). Use Restore Backup or Disable & Restore in Manage Profiles.",
-                    repair: interrupted ? .recoverLayout : nil)
+                    title: "Claude Desktop’s folder does not match the active profile",
+                    detail: desktopRepairDetail(reason: detail),
+                    repair: manager.desktopRepair() == nil ? nil : .useCurrentDesktop)
             ]
         case .unsupportedFilesystem(let detail):
             // Symlinked ancestors are reported individually by the path check.
             if checkPathChain().contains(where: { $0.severity == .error }) { return [] }
             return [
                 DiagnosticFinding(
-                    id: "layout.filesystem", severity: .error, title: "Unsupported filesystem", detail: detail)
+                    id: "layout.filesystem", severity: .error, title: "This disk can’t be used for profiles",
+                    detail: detail)
             ]
+        }
+    }
+
+    private func metadataFinding(_ problem: ProfileStore.MetadataProblem) -> DiagnosticFinding {
+        let detail: String
+        switch problem {
+        case .damaged(hasPrevious: true):
+            detail = """
+                \(store.profilesFileURL.path) is damaged or missing. The version from before the last change is \
+                intact and can be restored. The damaged file is kept next to it.
+                """
+        case .damaged(hasPrevious: false):
+            detail = """
+                \(store.profilesFileURL.path) and its backup are damaged or missing. The profile folders are still \
+                there, so the list can be rebuilt from them. Names and colors are lost; rename the profiles \
+                afterwards. Damaged files are kept.
+                """
+        case .newerVersion, .storageUnavailable:
+            detail = store.lastPersistError ?? "The profile storage could not be read."
+        }
+        return DiagnosticFinding(
+            id: "metadata",
+            severity: .error,
+            title: "The list of profiles could not be read",
+            detail: detail,
+            repair: problem.isRepairable ? .restoreProfileList : nil)
+    }
+
+    private func desktopRepairDetail(reason: String) -> String {
+        let folder = manager.desktopCanonicalPath.tildePath
+        switch manager.desktopRepair() {
+        case .activate(let profile):
+            return """
+                \(folder) belongs to “\(profile.name)”, but another profile is recorded as active. The repair \
+                makes “\(profile.name)” the active profile. No files are moved.
+                """
+        case .claim(let profile):
+            return """
+                \(folder) is missing or was reset, for example by reinstalling Claude. The repair keeps the folder \
+                as it is now and uses it for “\(profile.name)”. You may have to sign in to Claude Desktop again.
+                """
+        case nil:
+            return "\(reason)."
         }
     }
 
@@ -375,7 +469,8 @@ public final class DiagnosticsService {
                     id: "vm.ok",
                     severity: .ok,
                     title: "Cowork VM files contain no symlinks",
-                    detail: "Checked claude-code-vm and vm_bundles in \(desktopRoots().count) Desktop folder(s)."))
+                    detail:
+                        "Checked claude-code-vm and vm_bundles in \(counted(desktopRoots().count, "Desktop folder"))."))
         }
         return findings
     }
@@ -462,7 +557,7 @@ public final class DiagnosticsService {
             DiagnosticFinding(
                 id: "desktop.\(key).symlinks",
                 severity: .warning,
-                title: "Symlinks inside Claude Desktop's folder (\(root.label))",
+                title: "Symlinks inside Claude Desktop’s folder (\(root.label))",
                 detail: """
                     \(root.url.path) contains symlinks. Cowork's VM cannot follow them if it needs these files:
                     \(listed.joined(separator: "\n"))
@@ -472,7 +567,7 @@ public final class DiagnosticsService {
 
     // MARK: - Shell integration
 
-    private func checkShellIntegration() -> [DiagnosticFinding] {
+    private func checkShellIntegration(signatureValid: Bool) -> [DiagnosticFinding] {
         let installed =
             shellIntegration.integrationStatuses().contains(where: \.installed)
             || lstatKind(shellIntegration.dispatcherURL) != .missing
@@ -481,14 +576,16 @@ public final class DiagnosticsService {
                 DiagnosticFinding(
                     id: "shell.none",
                     severity: .ok,
-                    title: "Shell integration not installed",
-                    detail: "New terminals use Claude Code's default configuration.")
+                    title: "Profiles in Terminal are off",
+                    detail:
+                        "The claude command uses its standard settings and sign-in. You can turn this on in Settings, under Terminal."
+                )
             ]
         }
         var problems: [String] = []
-        if !shellIntegration.dispatcherSignatureValid() {
+        if !signatureValid {
             problems.append(
-                "The dispatcher at \(shellIntegration.dispatcherURL.path) is missing, not executable, "
+                "The terminal helper at \(shellIntegration.dispatcherURL.path) is missing, not executable, "
                     + "or fails code-signature verification.")
         }
         let manifestURL = shellIntegration.dispatcherManifestURL
@@ -498,32 +595,57 @@ public final class DiagnosticsService {
             let real = URL(fileURLWithPath: manifest.realClaudePath)
             let shim = shellIntegration.dispatcherURL.resolvingSymlinksInPath().standardizedFileURL
             if manifest.realClaudePath.isEmpty {
-                problems.append("dispatcher.json does not name a real claude binary. Install Claude Code.")
+                problems.append("Claude Code was not found. Install it, then run this check again.")
             } else if !fm.isExecutableFile(atPath: real.path) {
-                problems.append("dispatcher.json points at \(real.path), which is missing or not executable.")
+                problems.append("Claude Code is no longer at \(real.path).")
             } else if real.resolvingSymlinksInPath().standardizedFileURL == shim {
-                problems.append("dispatcher.json points back at the dispatcher itself (\(real.path)).")
+                problems.append("The terminal helper points at itself (\(real.path)) instead of Claude Code.")
             }
         } else {
             problems.append("\(manifestURL.path) is missing or unreadable.")
         }
+        var warnings: [DiagnosticFinding] = []
+        if problems.isEmpty, shellIntegration.dispatcherNeedsUpdate() {
+            warnings.append(
+                DiagnosticFinding(
+                    id: "shell.outdated",
+                    severity: .warning,
+                    title: "The terminal helper is from another version of the app",
+                    detail:
+                        "\(shellIntegration.dispatcherURL.path) differs from the one in this app. Reinstalling updates it.",
+                    repair: .reinstallShellIntegration))
+        }
+        if let (used, hidden) = shellIntegration.hiddenBashProfile() {
+            warnings.append(
+                DiagnosticFinding(
+                    id: "shell.bash-profile",
+                    severity: .warning,
+                    title: "Bash skips your \(hidden.lastPathComponent)",
+                    detail: """
+                        Bash login shells read only the first file they find, so \(used.path) hides \
+                        \(hidden.path). An earlier version of this app may have created that file. To use both, add \
+                        this line at the top of \(used.lastPathComponent):
+                          . "$HOME/\(hidden.lastPathComponent)"
+                        """))
+        }
         guard !problems.isEmpty else {
+            if !warnings.isEmpty { return warnings }
             return [
                 DiagnosticFinding(
                     id: "shell.ok",
                     severity: .ok,
-                    title: "Shell integration healthy",
-                    detail: "Dispatcher signature and real claude path verified.")
+                    title: "Profiles work in Terminal",
+                    detail: "The terminal helper is intact and finds Claude Code.")
             ]
         }
         return [
             DiagnosticFinding(
                 id: "shell.dispatcher",
                 severity: .error,
-                title: "Claude Code shell integration is broken",
+                title: "Profiles don’t work in Terminal",
                 detail: problems.joined(separator: "\n"),
                 repair: .reinstallShellIntegration)
-        ]
+        ] + warnings
     }
 
     // MARK: - Temp links
@@ -609,7 +731,7 @@ public final class DiagnosticsService {
                     id: "shared.ok",
                     severity: .ok,
                     title: "Shared Claude setup healthy",
-                    detail: "Installed and current in \(healthy) profile(s)."))
+                    detail: "Installed and current in \(counted(healthy, "profile"))."))
         }
         let anyInstalled = store.profiles.contains { shared.status(profileID: $0.id) != .notInstalled }
         if anyInstalled, shared.jqURL() == nil {
@@ -636,6 +758,14 @@ public final class DiagnosticsService {
             throw DiagnosticsError.migrationIsInteractive
         case .recoverLayout:
             try manager.recoverLayoutIfNeeded()
+        case .restoreProfileList:
+            try manager.repairProfileList()
+        case .useCurrentDesktop:
+            try manager.repairDesktop()
+        case .relinkPlugins(let profileID):
+            guard let profile = store.profiles.first(where: { $0.id == profileID }) else { return }
+            let count = try PluginPaths.repair(in: store.cliDirectory(profile))
+            store.appendLog("doctor: corrected \(count) plugin path(s) in \(profileID)")
         case .moveAside(let url, let profileID):
             try moveAside(url, profileID: profileID)
         case .reinstallShellIntegration:
@@ -651,10 +781,7 @@ public final class DiagnosticsService {
             store.appendLog("doctor: reinstalled the shared Claude setup in \(profileID)")
         case .overwriteSharedConfig:
             guard let sharedConfig else { throw DiagnosticsError.sharedConfigUnavailable }
-            logKeptCopy(try sharedConfig.deploy(overwriteLocalEdits: true))
-            for profile in store.profiles where sharedConfig.status(profileID: profile.id) != .notInstalled {
-                try sharedConfig.install(profileID: profile.id, yolo: nil)
-            }
+            logKeptCopy(try sharedConfig.updateAll(overwriteLocalEdits: true))
         }
     }
 
@@ -731,7 +858,7 @@ public final class DiagnosticsService {
         let errors = findings.filter { $0.severity == .error }.count
         let warnings = findings.filter { $0.severity == .warning }.count
         lines.append("")
-        lines.append("\(errors) error(s), \(warnings) warning(s)")
+        lines.append("\(counted(errors, "error")), \(counted(warnings, "warning"))")
         return lines.joined(separator: "\n") + "\n"
     }
 

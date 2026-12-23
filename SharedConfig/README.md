@@ -13,9 +13,9 @@ review of non-trivial changes. Judgment, synthesis and plan authorship stay in
 the main session. Subagents run on Opus; a `PreToolUse` hook enforces that
 deterministically, so the policy does not depend on the model remembering it.
 
-The same flow applies beyond code: consulting deliverables, candidate
-assessment, decision material, presentations and documents are first-class work,
-with the same research → synthesis → production → verification flow.
+The same flow applies beyond code: reports, decision material, presentations
+and other documents are first-class work, with the same research → synthesis →
+production → verification flow.
 
 ## Coding principles
 
@@ -60,8 +60,7 @@ claude-shared/             the canonical configuration
 │   ├── implementer.md          large, self-contained implementation
 │   └── verifier.md             independent review of non-trivial work
 └── skills/
-    ├── norwegian-business-writing/   professional Norwegian bokmål output
-    ├── consultant-matching/          CV/candidate matching against requirements
+    ├── claude-profiles/              which profile a session uses, pinning, troubleshooting
     └── deliverable-production/       reports, decks, memos, spreadsheets
 ```
 
@@ -82,14 +81,18 @@ links to it.
 Requires `jq`. Safe to run repeatedly.
 
 App users do not need the repository: Claude Profile Switcher bundles this
-directory and installs it natively per profile (Manage Profiles → … → Install
-Shared Claude Setup…, or the checkbox when creating a profile), with the same
-yolo opt-in. The app writes `.version` into `~/.config/claude-shared` to detect
+directory and installs it natively per profile (Settings → Profiles → ⓘ →
+Shared Claude setup, or when creating a profile), with the same yolo opt-in,
+there called "No permission prompts". The app writes `.version` into `~/.config/claude-shared` to detect
 updates and local edits; `verify.sh` ignores it. A copy without `.version` that
 differs from the bundle counts as edited: the app asks first and keeps it as
 `~/.config/claude-shared.backup-<timestamp>`. One difference: the app
 replaces only the shared `PreToolUse` entry and keeps every other hook, while
 `install.sh`'s deep merge replaces the whole `PreToolUse` array.
+
+Updating from the app updates every profile that uses the setup. A skill that is
+no longer part of it is unlinked. If the installed copy had been edited, the
+skill instead stays as a local copy in the profiles that used it.
 
 ## What is synchronized
 
@@ -111,8 +114,7 @@ the repo and running `install.sh` updates every profile at once.
 
 ## Permissions (yolo mode)
 
-Opt-in: `./install.sh --yolo` or the app's "Bypass permission prompts (yolo)"
-checkbox sets `permissions.defaultMode: "bypassPermissions"`, and
+Opt-in: `./install.sh --yolo` or the app's "No permission prompts" switch sets `permissions.defaultMode: "bypassPermissions"`, and
 `skipDangerousModePermissionPrompt: true` removes the warning dialog at startup.
 The main session and all subagents — subagents inherit the parent's permission
 mode — then run without permission prompts. Without the opt-in neither key is
@@ -235,9 +237,9 @@ is the parent (`.message.model`). An unknown parent is treated as Fable.
   prints where agent files live. Use the headless probe in `verify.sh` instead.
 - **`claude plugin validate` gives false alarms through symlinks.** Validate
   `~/.config/claude-shared/agents` directly instead of the profile path.
-- **The profile-switcher shim refuses recursive dispatch.** Running `claude`
-  from inside a Claude Code session fails; `install.sh` and `verify.sh` resolve
-  the real binary and skip the shim.
+- **Up to 2.0.0 the profile-switcher shim refuses to start inside a session.**
+  Later versions allow it and keep the session's profile. `install.sh` and
+  `verify.sh` resolve the real binary and skip the shim, so they work with both.
 - **Profiles are selected via `CLAUDE_CONFIG_DIR`**, pointing at
   `~/Library/Application Support/ClaudeProfileSwitcher/profiles/<uuid>/cli/`.
 - **`~/.claude` is a real directory in v2+, not a symlink** — global
@@ -248,7 +250,8 @@ is the parent (`.message.model`). An unknown parent is treated as Fable.
 
 ## Drift checks
 
-`verify.sh` fails on: missing shared files, wrong symlinks, wrong settings keys
+`verify.sh` fails on: missing shared files, an agent or skill with an invalid
+header (see below), wrong symlinks, wrong settings keys
 (`model` unset, `fallbackModel` not `["sonnet"]`, effort env override
 present, and with `--yolo` the two permission keys), a shared agent with an explicit `effort` override, an enabled plugin that fails to load
 (`claude plugin list`), hook misbehaviour (six
@@ -258,3 +261,15 @@ deployed `~/.config/claude-shared/` (which would mean someone edited the
 deployed copy directly). It reports, informationally: a `model` other than
 `opus`, enabled-plugin differences between profiles, and whether the
 document-skills plugin is installed per profile.
+
+## Agent and skill headers
+
+Claude Code loads a file with an invalid header without its name and
+description, so Claude never picks the skill by itself and nothing reports it.
+`verify.sh` and the app's tests therefore check that:
+
+- the header is closed, with one `key: value` per line
+- a value that contains `: ` or ` #`, or starts with a special character, is in
+  double quotes
+- `name` matches the folder (skills) or the file (agents)
+- `description` is present and at most 1,536 characters, where Claude Code cuts it

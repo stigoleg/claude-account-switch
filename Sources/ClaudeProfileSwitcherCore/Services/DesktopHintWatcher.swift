@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Observation
 import UserNotifications
 import os
 
@@ -11,79 +12,60 @@ import os
 /// Auto-switching Desktop on a `cd` would be too aggressive — the user may be
 /// mid-conversation with another account. We always confirm before swapping.
 @MainActor
+@Observable
 public final class DesktopHintWatcher {
-    private let store: ProfileStore
-    private let fm = FileManager.default
-    private var source: DispatchSourceFileSystemObject?
-    private var fileDescriptor: Int32 = -1
-    private var isRunning = false
-    private var lastSeenHint: String?
+    /// The user has turned off this app's notifications in System Settings, so
+    /// suggestions can't be shown.
+    public private(set) var notificationsBlocked = false
+
+    @ObservationIgnored private let store: ProfileStore
+    @ObservationIgnored private let hintFileURL: URL
+    /// Replaces the system notification in tests, where there is no app bundle.
+    @ObservationIgnored private let suggest: ((Profile) -> Void)?
+    @ObservationIgnored private var watcher: FolderWatcher?
+    @ObservationIgnored private var lastSeenHint: String?
 
     /// Called when the hint indicates the user wants a profile that isn't
     /// active. The view model wires this through `requestSwitch` so the
     /// existing "Claude Desktop is running" confirmation still fires.
-    public var onProfileRequested: ((Profile) -> Void)?
+    @ObservationIgnored public var onProfileRequested: ((Profile) -> Void)?
 
-    public init(store: ProfileStore) {
+    public init(store: ProfileStore, hintFileURL: URL, suggest: ((Profile) -> Void)? = nil) {
         self.store = store
-    }
-
-    public var hintFileURL: URL {
-        URL(fileURLWithPath: NSHomeDirectory())
-            .appendingPathComponent(".config/claude-profile-switcher/desktop-hint")
+        self.hintFileURL = hintFileURL
+        self.suggest = suggest
     }
 
     public func start() {
-        guard !isRunning else { return }
-        ensureNotificationAuthorization()
+        guard watcher == nil else { return }
+        let folder = hintFileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        // Other files in the folder change too; an old hint is not news.
+        lastSeenHint = try? String(contentsOf: hintFileURL, encoding: .utf8)
+        watcher = FolderWatcher(folder) { [weak self] in self?.handleHintChanged() }
 
-        let parent = hintFileURL.deletingLastPathComponent()
-        try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
-        if !fm.fileExists(atPath: hintFileURL.path) {
-            fm.createFile(atPath: hintFileURL.path, contents: nil)
-        }
-
-        let fd = open(hintFileURL.path, O_EVTONLY)
-        guard fd >= 0 else { return }
-        self.fileDescriptor = fd
-
-        // Use a background queue and hop to the main actor explicitly inside
-        // the handler so the actor boundary is part of the contract — not a
-        // side effect of which DispatchQueue we happen to schedule on.
-        let src = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .extend, .rename, .delete],
-            queue: .main
-        )
-        src.setEventHandler { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.handleHintChanged()
-            }
-        }
-        src.resume()
-        self.source = src
-        self.isRunning = true
-
-        // Set up the notification delegate (lazy, idempotent).
+        guard suggest == nil else { return }
         NotificationDelegate.shared.setHandler { [weak self] profileID in
-            guard let self else { return }
-            if let profile = self.store.profiles.first(where: { $0.id == profileID }) {
-                self.onProfileRequested?(profile)
-            }
+            guard let self, let profile = self.store.profiles.first(where: { $0.id == profileID }) else { return }
+            self.onProfileRequested?(profile)
         }
-        UNUserNotificationCenter.current().delegate = NotificationDelegate.shared
+        let center = UNUserNotificationCenter.current()
+        center.delegate = NotificationDelegate.shared
+        Task {
+            _ = try? await center.requestAuthorization(options: [.alert, .sound])
+            await refreshNotificationPermission()
+        }
     }
 
     public func stop() {
-        source?.cancel()
-        source = nil
-        // The cancel handler also closes the fd; this is belt-and-braces in
-        // case stop() is called before the source has been resumed.
-        if fileDescriptor >= 0 {
-            close(fileDescriptor)
-            fileDescriptor = -1
-        }
-        isRunning = false
+        watcher?.cancel()
+        watcher = nil
+    }
+
+    public func refreshNotificationPermission() async {
+        guard suggest == nil, watcher != nil else { return }
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        notificationsBlocked = settings.authorizationStatus == .denied
     }
 
     private func handleHintChanged() {
@@ -114,13 +96,13 @@ public final class DesktopHintWatcher {
         // Already on this profile? Nothing to do.
         if store.activeProfileID == profile.id { return }
 
-        notify(profile: profile)
+        if let suggest { suggest(profile) } else { notify(profile: profile) }
     }
 
     private func notify(profile: Profile) {
         let content = UNMutableNotificationContent()
         content.title = "Switch Claude Desktop to “\(profile.name)”?"
-        content.body = "You're in a project bound to this profile. Click to switch."
+        content.body = "You are working in a folder pinned to this profile."
         content.categoryIdentifier = "claude-profile-switch"
         content.userInfo = ["profileID": profile.id.uuidString]
         content.sound = .default
@@ -148,10 +130,6 @@ public final class DesktopHintWatcher {
             trigger: nil
         )
         UNUserNotificationCenter.current().add(request) { _ in }
-    }
-
-    private func ensureNotificationAuthorization() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 }
 

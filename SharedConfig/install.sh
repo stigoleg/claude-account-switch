@@ -14,8 +14,8 @@
 # permissions.allow — is preserved. settings.json is backed up before every
 # change. Without --yolo the two permission keys are never set or changed.
 #
-# Claude Profile Switcher installs the same setup natively (Manage Profiles →
-# … → Install Shared Claude Setup); this script is the developer path.
+# Claude Profile Switcher installs the same setup natively (Settings →
+# Profiles → ⓘ → Shared Claude setup); this script is the developer path.
 #
 # Run this after migrating Claude Profile Switcher, or when a profile has lost
 # its links.

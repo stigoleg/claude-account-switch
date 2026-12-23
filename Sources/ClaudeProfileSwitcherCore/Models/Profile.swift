@@ -51,16 +51,50 @@ public struct Profile: Identifiable, Hashable, Codable, Sendable {
         self.revision = try c.decodeIfPresent(ProfileRevision.self, forKey: .revision) ?? .legacy
     }
 
-    public var color: Color { Color(hex: colorHex) ?? .accentColor }
+    public var color: Color { ProfileColor(hex: colorHex)?.color ?? Color(hex: colorHex) ?? .accentColor }
 
-    public static let defaultColors: [String] = [
-        "#E07856",  // claude orange
-        "#5B8DEF",  // blue
-        "#4FB286",  // green
-        "#B968C7",  // purple
-        "#F2C14E",  // amber
-        "#E16B6B",  // red
-    ]
+    public static let defaultColors = ProfileColor.allCases.map(\.rawValue)
+}
+
+/// The colors to choose from. Saved as hex, and shown as the system's own
+/// color, which adapts to Dark Mode and Increase Contrast.
+public enum ProfileColor: String, CaseIterable, Sendable {
+    case blue = "#007AFF"
+    case purple = "#AF52DE"
+    case pink = "#FF2D55"
+    case red = "#FF3B30"
+    case orange = "#FF9500"
+    case yellow = "#FFCC00"
+    case green = "#34C759"
+    case gray = "#8E8E93"
+
+    init?(hex: String) { self.init(rawValue: hex.uppercased()) }
+
+    var color: Color {
+        switch self {
+        case .blue: return .blue
+        case .purple: return .purple
+        case .pink: return .pink
+        case .red: return .red
+        case .orange: return .orange
+        case .yellow: return .yellow
+        case .green: return .green
+        case .gray: return .gray
+        }
+    }
+
+    var name: String {
+        switch self {
+        case .blue: return "Blue"
+        case .purple: return "Purple"
+        case .pink: return "Pink"
+        case .red: return "Red"
+        case .orange: return "Orange"
+        case .yellow: return "Yellow"
+        case .green: return "Green"
+        case .gray: return "Gray"
+        }
+    }
 }
 
 public struct ProfileRevision: Codable, Hashable, Sendable, Comparable {

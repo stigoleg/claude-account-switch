@@ -5,6 +5,7 @@ SUPPORT_DIR := $(HOME)/Library/Application Support/ClaudeProfileSwitcher
 DIST_DIR    := ./dist
 # Recursively expanded so version.sh runs when a dist target actually fires.
 VERSION      = $(shell ./Scripts/version.sh version)
+# Installed apps look for this exact name when they update themselves.
 ZIP_NAME     = ClaudeProfileSwitcher-$(VERSION).zip
 DMG_NAME     = ClaudeProfileSwitcher-$(VERSION).dmg
 

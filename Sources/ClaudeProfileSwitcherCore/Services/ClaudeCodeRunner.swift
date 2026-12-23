@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 
 public struct ClaudeCodeAuthStatus: Codable, Equatable, Sendable {
@@ -47,75 +46,55 @@ extension ClaudeCodeRunning {
 public struct ClaudeCodeRunner: ClaudeCodeRunning, Sendable {
     public let candidates: [URL]
     public let timeout: TimeInterval
+    private let discovery: ClaudeDiscovery
 
-    public init(candidates: [URL]? = nil, timeout: TimeInterval = 5) {
-        self.candidates = candidates ?? SystemSurfaceLocator.defaultCandidatePaths()
+    public init(candidates: [URL]? = nil, timeout: TimeInterval = 5, discovery: ClaudeDiscovery = .shared) {
+        self.candidates = candidates ?? ClaudeExecutableLocator.installCandidates()
         self.timeout = timeout
+        self.discovery = discovery
     }
 
     public func executableURL() -> URL? {
-        candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
+        ClaudeExecutableLocator.firstExecutable(
+            in: candidates + [discovery.url].compactMap { $0 }, excluding: [])
     }
 
     public func authStatus(configDirectory: URL) async throws -> ClaudeCodeAuthStatus {
-        let data = try await run(
+        let output = try await run(
             arguments: ["auth", "status", "--json"], configDirectory: configDirectory)
-        guard let value = try? JSONDecoder().decode(ClaudeCodeAuthStatus.self, from: data) else {
-            throw ClaudeCodeRunnerError.invalidStatus
+        // Claude Code exits with 1 when signed out, and says so in the JSON.
+        if let value = try? JSONDecoder().decode(ClaudeCodeAuthStatus.self, from: output.stdout) {
+            return value
         }
-        return value
+        try Self.requireSuccess(output)
+        throw ClaudeCodeRunnerError.invalidStatus
     }
 
     public func logout(configDirectory: URL?) async throws {
-        _ = try await run(arguments: ["auth", "logout"], configDirectory: configDirectory)
+        try Self.requireSuccess(try await run(arguments: ["auth", "logout"], configDirectory: configDirectory))
     }
 
     public func runCommand(_ arguments: [String], configDirectory: URL, timeout: TimeInterval) async throws {
-        _ = try await run(arguments: arguments, configDirectory: configDirectory, timeout: timeout)
+        try Self.requireSuccess(
+            try await run(arguments: arguments, configDirectory: configDirectory, timeout: timeout))
     }
 
-    private func run(arguments: [String], configDirectory: URL?, timeout: TimeInterval? = nil) async throws -> Data {
+    private func run(
+        arguments: [String], configDirectory: URL?, timeout: TimeInterval? = nil
+    ) async throws -> Subprocess.Output {
         guard let executable = executableURL() else { throw ClaudeCodeRunnerError.executableNotFound }
-        let timeout = timeout ?? self.timeout
-        return try await Task.detached(priority: .utility) {
-            let process = Process()
-            process.executableURL = executable
-            process.arguments = arguments
-            var environment = ProcessInfo.processInfo.environment
-            if let configDirectory {
-                environment["CLAUDE_CONFIG_DIR"] = configDirectory.path
-            } else {
-                environment.removeValue(forKey: "CLAUDE_CONFIG_DIR")
-            }
-            environment["CLAUDE_PROFILE_SWITCHER_DISPATCHED"] = nil
-            process.environment = environment
-            let stdout = Pipe()
-            let stderr = Pipe()
-            process.standardOutput = stdout
-            process.standardError = stderr
+        var environment = ProcessInfo.processInfo.environment
+        environment["CLAUDE_CONFIG_DIR"] = configDirectory?.path
+        environment["CLAUDE_PROFILE_SWITCHER_DISPATCHED"] = nil
+        let output = try await Subprocess.runInBackground(
+            executable, arguments, environment: environment, timeout: timeout ?? self.timeout)
+        if output.timedOut { throw ClaudeCodeRunnerError.timedOut }
+        return output
+    }
 
-            try process.run()
-            let deadline = Date().addingTimeInterval(timeout)
-            while process.isRunning, Date() < deadline {
-                usleep(50_000)
-            }
-            if process.isRunning {
-                process.terminate()
-                let terminationDeadline = Date().addingTimeInterval(0.5)
-                while process.isRunning, Date() < terminationDeadline { usleep(25_000) }
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-                process.waitUntilExit()
-                throw ClaudeCodeRunnerError.timedOut
-            }
-            let output = stdout.fileHandleForReading.readDataToEndOfFile()
-            let errorData = stderr.fileHandleForReading.readDataToEndOfFile()
-            guard process.terminationStatus == 0 else {
-                let message =
-                    String(data: errorData, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                throw ClaudeCodeRunnerError.failed(process.terminationStatus, message)
-            }
-            return output
-        }.value
+    private static func requireSuccess(_ output: Subprocess.Output) throws {
+        guard output.exitedNormally, output.status == 0 else {
+            throw ClaudeCodeRunnerError.failed(output.status, output.errorText)
+        }
     }
 }
