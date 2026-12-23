@@ -47,6 +47,7 @@ struct DiagnosticsView: View {
             Spacer()
             if !vm.safeRepairActions.isEmpty {
                 Button("Repair All") { vm.applySafeRepairs() }
+                    .buttonStyle(MainButtonStyle())
                     .keyboardShortcut(.defaultAction)
                     .disabled(vm.isSwitching)
                     .help("Applies every repair that can’t lose any data.")

@@ -105,6 +105,7 @@ public struct CopyConfigSheet: View {
             Button("Cancel", role: .cancel) { onDone() }
                 .keyboardShortcut(.cancelAction)
             Button("Continue") { runPlan() }
+                .buttonStyle(MainButtonStyle())
                 .keyboardShortcut(.defaultAction)
                 .disabled(source == nil || categories.isEmpty || isWorking)
         }
@@ -193,6 +194,7 @@ public struct CopyConfigSheet: View {
                 .keyboardShortcut(.cancelAction)
                 .disabled(isWorking)
             Button("Copy") { runExecute(plan) }
+                .buttonStyle(MainButtonStyle())
                 .keyboardShortcut(.defaultAction)
                 .disabled(
                     vm.isSwitching || isWorking || plan.isEmpty
@@ -268,6 +270,7 @@ public struct CopyConfigSheet: View {
         } buttons: {
             Spacer()
             Button("Done") { onDone() }
+                .buttonStyle(MainButtonStyle())
                 .keyboardShortcut(.defaultAction)
         }
     }

@@ -5,14 +5,19 @@ struct OpenClaudeCodeMenu: View {
     @Bindable var vm: AppViewModel
     /// Nil lists all profiles.
     var profile: Profile?
-    /// In the panel it looks like the rows around it.
-    var isRow = false
+    var look = Look.submenu
+
+    enum Look {
+        case submenu, button
+        /// Like the rows around it in the panel.
+        case row
+    }
 
     var body: some View {
-        if isRow {
-            menu.menuStyle(.button).buttonStyle(FrameButtonStyle()).menuIndicator(.hidden)
-        } else {
-            menu
+        switch look {
+        case .submenu: menu
+        case .button: menu.menuStyle(.button).menuIndicator(.hidden)
+        case .row: menu.menuStyle(.button).buttonStyle(FrameButtonStyle()).menuIndicator(.hidden)
         }
     }
 
@@ -27,15 +32,19 @@ struct OpenClaudeCodeMenu: View {
                 }
             }
         } label: {
-            if isRow {
+            switch look {
+            case .submenu: Text("Open Claude Code")
+            // The standard arrow has a darker color than the rest.
+            case .button:
+                Text("Open Claude Code \(Image(systemName: "chevron.down"))")
+                    .accessibilityLabel("Open Claude Code")
+            case .row:
                 HStack(spacing: 10) {
                     Image(systemName: "terminal").frame(width: 18).accessibilityHidden(true)
                     Text("Open Claude Code")
                     Spacer(minLength: 0)
                     Image(systemName: "chevron.right").imageScale(.small).accessibilityHidden(true)
                 }
-            } else {
-                Text("Open Claude Code")
             }
         }
         .disabled(vm.layoutHealth != .healthy || vm.surfaces.cli == .notInstalled)

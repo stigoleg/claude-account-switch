@@ -72,6 +72,7 @@ public struct SharedConfigSheet: View {
                     profile, yolo: yolo == initialYolo ? nil : yolo, documentSkills: documentSkills)
                 onDone()
             }
+            .buttonStyle(MainButtonStyle())
             .keyboardShortcut(.defaultAction)
             .disabled(vm.isSwitching)
         }

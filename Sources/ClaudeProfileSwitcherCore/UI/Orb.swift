@@ -111,7 +111,7 @@ struct UsageBar: View {
     }
 }
 
-/// A group on the page.
+/// A group on the page, in the same style as the groups in Settings.
 struct Card<Content: View>: View {
     var spacing: CGFloat = 10
     @ViewBuilder let content: Content
@@ -125,10 +125,72 @@ struct Card<Content: View>: View {
             .background(theme.card.color, in: .rect(cornerRadius: 14, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(.primary.opacity(contrast == .increased ? 0.5 : 0), lineWidth: 1)
+                    .strokeBorder(.primary.opacity(contrast == .increased ? 0.5 : 0.1), lineWidth: 0.5)
             }
             // VoiceOver reads one card at a time, also when two are side by side.
             .accessibilityElement(children: .contain)
+    }
+}
+
+/// The most important button of a page or a sheet, flat and in the profile's
+/// color. macOS makes its own darker and adds a gradient.
+struct MainButtonStyle: ButtonStyle {
+    @Environment(\.theme) private var theme
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.controlSize) private var controlSize
+    @Environment(\.controlActiveState) private var window
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: controlSize == .large ? 7 : 5, style: .continuous)
+        // Gray in a window in the background, like the buttons next to it.
+        let isColored = isEnabled && window != .inactive
+        configuration.label
+            .foregroundStyle(isColored ? .white : .primary)
+            .opacity(isEnabled ? 1 : 0.4)
+            .padding(.horizontal, controlSize == .large ? 12 : 9)
+            .frame(minHeight: controlSize == .large ? 28 : 20)
+            .background(isColored ? theme.button.color : .primary.opacity(0.1), in: shape)
+            .overlay { shape.strokeBorder(.primary.opacity(contrast == .increased ? 0.5 : 0), lineWidth: 1) }
+            .overlay { shape.fill(.black.opacity(configuration.isPressed ? 0.15 : 0)) }
+            .contentShape(shape)
+    }
+}
+
+/// A flat switch in the profile's color, for the same reason.
+struct FlatSwitchStyle: ToggleStyle {
+    @Environment(\.theme) private var theme
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.controlActiveState) private var window
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func makeBody(configuration: Configuration) -> some View {
+        let isColored = configuration.isOn && window != .inactive
+        LabeledContent {
+            Button {
+                configuration.isOn.toggle()
+            } label: {
+                Capsule()
+                    .fill(isColored ? theme.mark.color : .primary.opacity(configuration.isOn ? 0.4 : 0.16))
+                    .overlay {
+                        Capsule().strokeBorder(.primary.opacity(contrast == .increased ? 0.5 : 0), lineWidth: 1)
+                    }
+                    .overlay(alignment: configuration.isOn ? .trailing : .leading) {
+                        Circle().fill(.white).shadow(color: .black.opacity(0.2), radius: 1, y: 0.5).padding(1.5)
+                    }
+                    .frame(width: 28, height: 16)
+                    .contentShape(.capsule)
+                    .animation(.snappy(duration: 0.18), value: configuration.isOn)
+            }
+            .buttonStyle(.plain)
+            .opacity(isEnabled ? 1 : 0.5)
+        } label: {
+            configuration.label
+        }
+        // A real switch for VoiceOver.
+        .accessibilityRepresentation {
+            Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.switch)
+        }
     }
 }
 

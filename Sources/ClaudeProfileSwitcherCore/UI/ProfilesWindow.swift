@@ -65,6 +65,8 @@ public struct ProfilesWindow: View {
                 case .update: UpdateSheet(vm: vm)
                 }
             }
+            // A sheet doesn't get the window's colors by itself.
+            .themed(vm.frameHex)
             .messageAlerts(vm)
         }
         .messageAlerts(vm, isCovered: sheet.wrappedValue != nil)
@@ -128,7 +130,7 @@ private struct NoProfiles: View {
                 Button("Diagnose & Repair…") { vm.page = .settings(.repair) }
             }
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(MainButtonStyle())
         .controlSize(.large)
     }
 }

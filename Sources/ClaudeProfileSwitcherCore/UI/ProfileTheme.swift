@@ -15,6 +15,7 @@ struct ProfileTheme: Equatable {
     let selection: ThemeColor
     let page: ThemeColor
     let card: ThemeColor
+    let sheet: ThemeColor
     /// The circle on a frame, also another profile's: all are equally light.
     let frameMark: ThemeColor
     /// Circles, rings and bars on the page, and what is not filled of them.
@@ -44,7 +45,9 @@ struct ProfileTheme: Equatable {
         frameTop = dark ? color(0.29, 0.034, turn: 12) : color(0.95, 0.032, turn: 12)
         frameBottom = dark ? color(0.255, 0.032, turn: -14) : color(0.915, 0.05, turn: -14)
         page = dark ? gray(0.235) : gray(0.995)
-        card = dark ? gray(0.275) : gray(0.968)
+        card = dark ? gray(0.25) : gray(0.985)
+        // Lies on top of the page, which is dimmed behind it.
+        sheet = dark ? gray(0.28) : page
         track = dark ? color(0.38, 0.04) : color(0.9, 0.04)
 
         // In light, what is selected opens into the page.
@@ -56,14 +59,16 @@ struct ProfileTheme: Equatable {
 
         // As close to the picked color as possible.
         frameMark = base.readable(on: frame + [selection], ratio: shape)
-        mark = base.readable(on: [page, card], ratio: shape)
+        mark = base.readable(on: [page, card, sheet], ratio: shape)
         onMark = mark.contrast(with: .white) >= max(shape, 3) ? .white : .black
-        tint = base.readable(on: [page, card], ratio: text)
-        // White text on it, and it must stand out from the page itself. With
-        // Increase Contrast nothing does both; macOS then draws a border.
-        let behind = card
-        let both = base.readable { $0.contrast(with: .white) >= text && $0.contrast(with: behind) >= 3 }
-        button = both ?? base.readable(on: [.white], ratio: text)
+        tint = base.readable(on: [page, card, sheet], ratio: text)
+        // White text on it, as readable as on Apple's own blue, and it must stand
+        // out from what is behind it. With Increase Contrast nothing does both,
+        // and the button has a border.
+        let onButton = increasedContrast ? 7.0 : 4.0
+        let behind = sheet
+        let both = base.readable { $0.contrast(with: .white) >= onButton && $0.contrast(with: behind) >= 3 }
+        button = both ?? base.readable(on: [.white], ratio: onButton)
     }
 }
 
@@ -186,6 +191,6 @@ private struct Themed: ViewModifier {
     func body(content: Content) -> some View {
         let theme = ProfileTheme(
             hex: hex, dark: colorScheme == .dark, increasedContrast: contrast == .increased)
-        content.environment(\.theme, theme).tint(theme.button.color)
+        content.environment(\.theme, theme).tint(theme.mark.color)
     }
 }
