@@ -18,7 +18,7 @@ struct ProfilePage: View {
                 PageNotices(vm: vm)
                 hero.padding(.vertical, 10)
                 progress
-                if vm.layoutHealth == .healthy, !needsLocalSetup {
+                if vm.showsPins(of: profile) {
                     HStack(spacing: 14) {
                         app("Claude Desktop", "macwindow", .desktop, installed: vm.surfaces.desktop != .notInstalled)
                         app("Claude Code", "terminal", .cli, installed: vm.surfaces.cli != .notInstalled)
@@ -350,6 +350,7 @@ struct ProfileEditor: View {
     let profile: Profile
     let onDone: () -> Void
     @State private var name: String
+    @State private var originalHex: String
     @State private var problem: String?
     @FocusState private var nameFocused: Bool
 
@@ -358,6 +359,7 @@ struct ProfileEditor: View {
         self.profile = profile
         self.onDone = onDone
         self._name = State(initialValue: profile.name)
+        self._originalHex = State(initialValue: profile.colorHex)
     }
 
     var body: some View {
@@ -369,7 +371,7 @@ struct ProfileEditor: View {
                     .labelsHidden()
                     .focused($nameFocused)
                     .onSubmit(save)
-                Button("Cancel", role: .cancel, action: onDone)
+                Button("Cancel", role: .cancel, action: cancel)
                     .keyboardShortcut(.cancelAction)
                 Button("Done", action: save)
                     .keyboardShortcut(.defaultAction)
@@ -378,6 +380,12 @@ struct ProfileEditor: View {
             if let problem { ProblemLabel(problem) }
         }
         .onAppear { nameFocused = true }
+    }
+
+    /// The color changes at once, so that you see it on the page.
+    private func cancel() {
+        if profile.colorHex != originalHex { vm.setColor(profile, hex: originalHex) }
+        onDone()
     }
 
     private func save() {

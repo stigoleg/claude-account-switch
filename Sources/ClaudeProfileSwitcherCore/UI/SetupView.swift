@@ -50,6 +50,7 @@ struct SetupView: View {
             TextField("Name of your first profile", text: $name, prompt: Text("Name"))
                 .textFieldStyle(.roundedBorder)
                 .controlSize(.large)
+                .accessibilityLabel("Name of your first profile")
             ProfileColorPicker(hex: vm.setupColor) { vm.setupColor = $0 }
         }
         .disabled(vm.isSwitching)
@@ -126,7 +127,7 @@ struct SetupView: View {
         HStack(alignment: .top, spacing: 14) {
             Image(systemName: symbol)
                 .font(.title)
-                .foregroundStyle(.tint)
+                .foregroundStyle(theme.tint.color)
                 .frame(width: 36)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {

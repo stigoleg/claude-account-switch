@@ -8,7 +8,10 @@ final class ProfileThemeTests: XCTestCase {
     /// someone can pick in the color picker.
     private let colors =
         ProfileColor.allCases.map(\.rawValue) + ["#5B8DEF", "#E07856"]
-        + ["#FFFFFF", "#000000", "#FFFF00", "#00FFFF", "#0000FF", "#00FF00", "#FF00FF", "#808080", "#FFFFF0"]
+        + [
+            "#FFFFFF", "#000000", "#FFFF00", "#00FFFF", "#0000FF", "#00FF00", "#FF00FF", "#808080", "#FFFFF0",
+            "#000080", "#003366", "#200040",
+        ]
 
     func testEverythingIsReadableInEveryColor() {
         for hex in colors {
@@ -18,6 +21,9 @@ final class ProfileThemeTests: XCTestCase {
                     let text = increased ? 7.0 : 4.5
                     let shape = increased ? 4.5 : 3.0
                     let frame = [theme.frameTop, theme.frameBottom, theme.selection]
+                    if !increased {
+                        XCTAssertGreaterThanOrEqual(theme.button.contrast(with: theme.card), 3, "button shape, \(hex)")
+                    }
                     let pairs: [(String, ThemeColor, [ThemeColor], Double)] = [
                         ("text on the frame", theme.onFrame, frame, text),
                         ("small text on the frame", theme.onFrameSecondary, frame, text),

@@ -136,6 +136,14 @@ final class SignInStatusTests: XCTestCase {
         vm.stopWaitingForTerminalSignIn(profile)
         XCTAssertFalse(vm.isWaitingForTerminalSignIn(profile))
         await eventually("sign-in task ended") { !vm.isSwitching }
+
+        // Its page has the instructions and Cancel, wherever it was started.
+        let work = try vm.manager.createProfile(name: "Work")
+        vm.page = .settings(.general)
+        vm.signIn(work, method: .cli)
+        XCTAssertEqual(vm.shownPage, .profile(work.id))
+        vm.cancelSignIn()
+        await eventually("sign-in task ended") { !vm.isSwitching }
     }
 
     // MARK: - Window flows
@@ -313,6 +321,7 @@ final class SignInStatusTests: XCTestCase {
                 with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
                 context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53
             ))
+        vm.setColor(profile, hex: "#123456")
         XCTAssertTrue(window.performKeyEquivalent(with: esc))
         await eventually("closed") { isDone }
         XCTAssertEqual(vm.store.profiles.first?.name, profile.name)
@@ -352,6 +361,13 @@ final class SignInStatusTests: XCTestCase {
         vm.showWindow(.settings(.repair))
         XCTAssertEqual(opened, 1)
         XCTAssertEqual(vm.shownPage, .settings(.repair))
+
+        vm.sheet = .newProfile
+        vm.showWindow(sheet: .update)
+        XCTAssertEqual(vm.sheet, .newProfile, "a form someone fills in stays")
+        vm.sheet = nil
+        vm.showWindow(sheet: .update)
+        XCTAssertEqual(vm.sheet, .update)
     }
 
     func testAFailedSwitchKeepsThePageAndTheFrame() async throws {
@@ -432,7 +448,8 @@ final class SignInStatusTests: XCTestCase {
         // The one that is not set up here can't be chosen, in any way.
         _ = press(.down)
         XCTAssertEqual(model.selection, last.id)
-        model.select(elsewhere.id)
+        model.pointer = { CGPoint(x: 1, y: 1) }
+        model.hover(elsewhere.id)
         XCTAssertEqual(model.selection, last.id)
         XCTAssertEqual(press(.command("3")), [])
         _ = press(.down)
@@ -476,6 +493,99 @@ final class SignInStatusTests: XCTestCase {
         await eventually("smallest size known") { window.contentMinSize.width >= 760 }
         window.setFrame(CGRect(x: 0, y: 0, width: 293, height: 300), display: false)
         await eventually("grows back") { window.frame.width >= 760 && window.frame.height >= 520 }
+    }
+
+    func testAPointerThatLiesStillDoesNotChoose() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, _) = try await makeViewModel(in: tmp)
+        let work = try vm.manager.createProfile(name: "Work")
+        let woodwork = try vm.manager.createProfile(name: "Woodwork")
+        vm.refreshFromDisk()
+        let model = SwitcherModel(vm: vm)
+        var pointer = CGPoint(x: 10, y: 10)
+        model.pointer = { pointer }
+
+        model.open()
+        model.hover(woodwork.id)
+        XCTAssertEqual(model.selection, work.id, "the panel opened under the pointer")
+        model.query = "wo"
+        model.hover(woodwork.id)
+        XCTAssertEqual(model.selection, work.id, "the list moved, not the pointer")
+        pointer.x += 1
+        model.hover(woodwork.id)
+        XCTAssertEqual(model.selection, woodwork.id)
+        XCTAssertTrue(model.handle(.up))
+        model.hover(woodwork.id)
+        XCTAssertEqual(model.selection, work.id, "the arrow keys win over a pointer that lies still")
+    }
+
+    func testPanelOpenedDuringASwitchShowsIt() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, _) = try await makeViewModel(in: tmp)
+        let work = try vm.manager.createProfile(name: "Work")
+        let model = SwitcherModel(vm: vm)
+        let switching = vm.switchTo(work)
+        await eventually("under way") { vm.switchingTo != nil || vm.isActive(work) }
+        if vm.switchingTo != nil {
+            model.open()
+            XCTAssertEqual(model.progress?.id, work.id)
+        }
+        await switching?.value
+        model.open()
+        XCTAssertNil(model.progress)
+    }
+
+    func testSetupCanNotBeLeftHalfway() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, _) = try await makeViewModel(in: tmp)
+        let shell = AppShell(vm: vm, opensWindowAtLaunch: false)
+        let window = NSWindow()
+        window.isReleasedWhenClosed = false
+        XCTAssertEqual(shell.applicationShouldTerminate(.shared), .terminateNow)
+
+        vm.sheet = .setup
+        XCTAssertTrue(shell.windowShouldClose(window), "nothing has started yet")
+        vm.isSwitching = true
+        XCTAssertFalse(shell.windowShouldClose(window))
+        XCTAssertEqual(shell.applicationShouldTerminate(.shared), .terminateCancel)
+        vm.showWindow(sheet: .update)
+        XCTAssertEqual(vm.sheet, .setup)
+
+        vm.sheet = nil
+        XCTAssertEqual(shell.applicationShouldTerminate(.shared), .terminateNow, "a sign-in can take minutes")
+    }
+
+    func testTheSuggestedColorIsKeptDuringSetup() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        for path in ["home/.claude", "home/Library/Application Support/Claude"] {
+            try FileManager.default.createDirectory(
+                at: tmp.appendingPathComponent(path), withIntermediateDirectories: true)
+        }
+        let vm = AppViewModel(environment: ["CPS_TEST_ROOT": tmp.path])
+        vm.runAlert = { _ in .alertFirstButtonReturn }
+        let suggested = vm.setupColor
+        vm.performSetup(profileName: "Private")
+        await eventually("set up") { vm.sheet != .setup }
+        XCTAssertEqual(vm.store.activeProfile?.colorHex, suggested)
+        XCTAssertEqual(vm.setupColor, suggested, "the window doesn't change on the way")
+    }
+
+    func testPinnedFoldersAreAlwaysShownSomewhere() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, first) = try await makeViewModel(in: tmp)
+        let elsewhere = try vm.manager.createProfile(name: "Elsewhere")
+        try FileManager.default.removeItem(at: vm.store.desktopDirectory(elsewhere))
+        vm.refreshFromDisk()
+        XCTAssertTrue(vm.showsPins(of: first))
+        XCTAssertFalse(vm.showsPins(of: elsewhere), "shown under Terminal")
+        try await vm.manager.disableAndRestore(targetProfile: first)
+        vm.refreshForWindow()
+        XCTAssertFalse(vm.showsPins(of: first))
     }
 
     func testPanelOpensBelowTheIcon() {
@@ -523,6 +633,12 @@ final class SignInStatusTests: XCTestCase {
         XCTAssertEqual(try key(53), .escape)
         XCTAssertEqual(try key(19, .command, "2"), .command("2"))
         XCTAssertNil(try key(19, [], "2"), "goes to the search field")
+        // A French keyboard, without and with Shift, and a numeric keypad.
+        XCTAssertEqual(try key(19, .command, "é"), .command("2"))
+        XCTAssertEqual(try key(19, [.command, .shift], "2"), .command("2"))
+        XCTAssertEqual(try key(84, [.command, .numericPad], "2"), .command("2"))
+        XCTAssertEqual(try key(45, .command, "n"), .command("n"))
+        XCTAssertNil(try key(45, [.command, .shift], "n"))
         XCTAssertNil(try key(125, [.shift, .numericPad, .function]))
     }
 

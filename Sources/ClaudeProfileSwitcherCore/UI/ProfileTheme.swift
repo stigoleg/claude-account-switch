@@ -54,7 +54,11 @@ struct ProfileTheme: Equatable {
         mark = base.readable(on: [page, card], ratio: shape)
         onMark = mark.contrast(with: .white) >= shape ? .white : .black
         tint = base.readable(on: [page, card], ratio: text)
-        button = base.readable(on: [.white], ratio: text)
+        // White text on it, and it must stand out from the page itself. With
+        // Increase Contrast nothing does both; macOS then draws a border.
+        let behind = card
+        let both = base.readable { $0.contrast(with: .white) >= text && $0.contrast(with: behind) >= 3 }
+        button = both ?? base.readable(on: [.white], ratio: text)
     }
 }
 
@@ -114,9 +118,14 @@ struct ThemeColor: Equatable {
 
     /// The closest lightness that stands out enough from all of `backgrounds`.
     func readable(on backgrounds: [ThemeColor], ratio: Double) -> ThemeColor {
-        func works(_ color: ThemeColor) -> Bool {
-            backgrounds.allSatisfy { color.contrast(with: $0) >= ratio }
-        }
+        let closest = readable { color in backgrounds.allSatisfy { color.contrast(with: $0) >= ratio } }
+        if let closest { return closest }
+        // Nothing does; take the better of the two ends.
+        func worst(_ color: ThemeColor) -> Double { backgrounds.map { color.contrast(with: $0) }.min() ?? 0 }
+        return worst(.white) > worst(.black) ? .white : .black
+    }
+
+    func readable(where works: (ThemeColor) -> Bool) -> ThemeColor? {
         for step in 0...100 {
             let distance = Double(step) / 100
             for lightness in [lightness - distance, lightness + distance] where (0...1).contains(lightness) {
@@ -124,9 +133,7 @@ struct ThemeColor: Equatable {
                 if works(candidate) { return candidate }
             }
         }
-        // Nothing does; take the better of the two ends.
-        func worst(_ color: ThemeColor) -> Double { backgrounds.map { color.contrast(with: $0) }.min() ?? 0 }
-        return worst(.white) > worst(.black) ? .white : .black
+        return nil
     }
 
     private var luminance: Double {

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct UpdateSheet: View {
     @Bindable var vm: AppViewModel
+    @Environment(\.theme) private var theme
 
     var body: some View {
         let update = vm.updates.available
@@ -20,6 +21,7 @@ struct UpdateSheet: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     Link("See What’s New…", destination: update.page).font(.callout)
+                        .foregroundStyle(theme.tint.color)
                 } else {
                     Text("You have the latest version").font(.friendly(.title3, .bold))
                 }

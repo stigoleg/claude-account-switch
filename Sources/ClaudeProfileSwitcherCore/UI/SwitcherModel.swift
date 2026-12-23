@@ -28,8 +28,15 @@ final class SwitcherModel {
 
     let vm: AppViewModel
     @ObservationIgnored var perform: (Action) -> Void = { _ in }
+    /// Replaced in tests.
+    @ObservationIgnored var pointer: () -> CGPoint = { NSEvent.mouseLocation }
+    @ObservationIgnored private var restingPointer = CGPoint.zero
     var query = "" {
-        didSet { if query != oldValue { selection = choices.first?.id } }
+        didSet {
+            guard query != oldValue else { return }
+            restingPointer = pointer()
+            selection = choices.first?.id
+        }
     }
     private(set) var selection: UUID?
     /// Where the arrow keys went, so that the list can follow. The pointer must
@@ -60,13 +67,19 @@ final class SwitcherModel {
 
     func open() {
         query = ""
-        progress = nil
+        progress = vm.store.profiles.first { $0.id == vm.switchingTo }
         arrowSelection = nil
+        restingPointer = pointer()
         // The one you most likely want, so that Return alone switches.
         selection = (choices.first { !vm.isActive($0.profile) } ?? choices.first)?.id
     }
 
-    func select(_ id: UUID) {
+    /// Only for a pointer that moved. One that lies still also ends up over
+    /// another row, when the panel opens or the list changes under it, and must
+    /// not decide what Return does.
+    func hover(_ id: UUID) {
+        guard pointer() != restingPointer else { return }
+        restingPointer = pointer()
         if choices.contains(where: { $0.id == id }) { selection = id }
     }
 
@@ -120,15 +133,19 @@ final class SwitcherModel {
         let current = choices.firstIndex { $0.id == selection }
         // Around the ends, as in menus with the arrow keys held.
         let next = current.map { ($0 + step + choices.count) % choices.count } ?? 0
+        restingPointer = pointer()
         selection = choices[next].id
         arrowSelection = selection
         let profile = choices[next].profile
         // VoiceOver stays in the search field, so say where the arrows went.
-        NSAccessibility.post(
-            element: NSApplication.shared, notification: .announcementRequested,
-            userInfo: [
-                .announcement: vm.isActive(profile) ? "\(profile.name), active" : profile.name,
-                .priority: NSAccessibilityPriorityLevel.high.rawValue,
-            ])
+        announce(vm.isActive(profile) ? "\(profile.name), active" : profile.name)
     }
+}
+
+/// Has VoiceOver say something that is only seen.
+@MainActor
+func announce(_ text: String) {
+    NSAccessibility.post(
+        element: NSApplication.shared.keyWindow ?? NSApplication.shared, notification: .announcementRequested,
+        userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
 }

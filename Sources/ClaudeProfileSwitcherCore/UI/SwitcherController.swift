@@ -54,7 +54,7 @@ final class SwitcherController: NSObject {
                 ["Claude Profile Switcher", name, problems ? "problems found" : nil].compactMap { $0 }
                     .joined(separator: ", "))
         } onChange: { [weak self] in
-            Task { @MainActor in self?.followStatus() }
+            Task { @MainActor [weak self] in self?.followStatus() }
         }
     }
 
@@ -127,7 +127,8 @@ final class SwitcherController: NSObject {
         guard outsideClicks == nil else { return }
         outsideClicks = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) {
             [weak self] _ in
-            MainActor.assumeIsolated { if self?.model.progress == nil { self?.close() } }
+            guard let self else { return }
+            MainActor.assumeIsolated { if self.model.progress == nil { self.close() } }
         }
     }
 
@@ -174,10 +175,16 @@ final class SwitcherController: NSObject {
         guard let switching = vm.requestSwitch(to: profile) else { return close() }
         model.progress = profile
         if asks { show(at: topLeft, takesFocus: false) }
+        announce("Switching to \(profile.name)")
         Task {
             await switching.value
-            // Long enough to see the color arrive.
-            if vm.isActive(profile) { try? await Task.sleep(for: .seconds(1.2)) }
+            if vm.isActive(profile) {
+                announce("\(profile.name) is active")
+                // Long enough to see the color arrive.
+                try? await Task.sleep(for: .seconds(1.2))
+            }
+            // Someone may have closed the panel and opened it again since.
+            guard model.progress?.id == id else { return }
             close()
             model.progress = nil
         }
@@ -223,15 +230,27 @@ final class SwitcherPanel: NSPanel {
         super.sendEvent(event)
     }
 
+    /// The row of digits. On a French keyboard, for example, they need Shift,
+    /// and the keys give "&" and "é" without it.
+    private static let digits: [UInt16: Character] = [
+        18: "1", 19: "2", 20: "3", 21: "4", 23: "5", 22: "6", 26: "7", 28: "8", 25: "9",
+    ]
+
     static func key(for event: NSEvent) -> SwitcherModel.Key? {
         let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        // With Command, `characters` is Latin also on a Russian keyboard.
+        let typed = event.characters?.first
+        if modifiers == .command || modifiers == [.command, .shift] {
+            if let typed, ("1"..."9").contains(typed) { return .command(typed) }
+            if let digit = digits[event.keyCode] { return .command(digit) }
+        }
         switch (Int(event.keyCode), modifiers) {
         case (126, []): return .up
         case (125, []): return .down
         case (53, []): return .escape
         case (36, []), (76, []): return .enter(option: false)
         case (36, .option), (76, .option): return .enter(option: true)
-        case (_, .command): return event.charactersIgnoringModifiers?.first.map { .command($0) }
+        case (_, .command): return typed.map { .command($0) }
         default: return nil
         }
     }

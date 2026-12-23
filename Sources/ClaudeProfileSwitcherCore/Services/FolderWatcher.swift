@@ -15,8 +15,8 @@ final class FolderWatcher {
             fileDescriptor: descriptor, eventMask: [.write, .extend, .rename, .delete], queue: .main)
         source.setCancelHandler { close(descriptor) }
         source.setEventHandler { [weak self] in
+            guard let self else { return }
             MainActor.assumeIsolated {
-                guard let self else { return }
                 if !self.source.data.isDisjoint(with: [.rename, .delete]) { self.isValid = false }
                 onChange()
             }

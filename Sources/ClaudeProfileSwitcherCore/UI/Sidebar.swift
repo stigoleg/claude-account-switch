@@ -50,6 +50,9 @@ struct Sidebar: View {
         // Below the window's own buttons.
         .padding(.top, 46)
         .padding(.bottom, 12)
+        // VoiceOver reads this side first, and not line by line across the window.
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Profiles")
     }
 
     private func isSettings(_ page: WindowPage?) -> Bool {
