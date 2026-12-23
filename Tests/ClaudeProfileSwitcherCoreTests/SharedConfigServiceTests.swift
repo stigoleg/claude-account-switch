@@ -709,7 +709,7 @@ final class StatusLineTests: XCTestCase {
         XCTAssertEqual(usage.fiveHour?.percentText, "63%")
         XCTAssertEqual(usage.sevenDay?.percentText, "41%")
         XCTAssertEqual(usage.readAt.timeIntervalSince1970, now, accuracy: 10)
-        XCTAssertTrue(usage.summary().hasPrefix("5-hour limit 63%, weekly limit 41% ("), usage.summary())
+        XCTAssertTrue(usage.summary().hasPrefix("5-hour limit 63%, weekly 41% ("), usage.summary())
         XCTAssertEqual(
             try fm.contentsOfDirectory(atPath: home.path).sorted(), [PlanUsage.filename, "tmp"], "no temporary files")
 

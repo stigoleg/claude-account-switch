@@ -256,36 +256,29 @@ final class SignInStatusTests: XCTestCase {
         await eventually("window knows") { vm.layoutHealth == .healthy }
     }
 
-    func testMenuBarMenu() async throws {
-        guard #available(macOS 14.4, *) else { throw XCTSkip("NSHostingMenu needs macOS 14.4") }
+    func testPanelFollowsTheStateOfTheApp() async throws {
         let (tmp, cleanup) = try TestSupport.makeTempDirectory()
         defer { cleanup() }
         let (vm, profile) = try await makeViewModel(in: tmp)
         try vm.createProfile(named: "Work")
-        vm.sheet = nil
-        await eventually("sign-in known") { vm.store.profiles.allSatisfy { vm.signInNote(for: $0) == "Not signed in" } }
-        func items() -> [NSMenuItem] {
-            let menu = NSHostingMenu(rootView: MenuBarView(vm: vm))
-            menu.update()
-            return menu.items.filter { !$0.isSeparatorItem }
-        }
-
-        let healthy = items()
-        // Older systems put the sign-in note in the title instead of below it.
-        XCTAssertEqual(healthy.filter { $0.state == .on }.map { $0.title.hasPrefix(profile.name) }, [true])
-        XCTAssertTrue(healthy.contains { $0.title.hasPrefix("Work") && $0.state == .off && $0.isEnabled })
-        XCTAssertTrue(healthy.contains { $0.title == "Settings…" && $0.keyEquivalent == "," })
-
-        XCTAssertFalse(healthy.contains { $0.title.hasPrefix("Update") })
-        vm.updates.available = AppUpdate(
-            version: try XCTUnwrap(AppVersion("2.1.0")), page: tmp, archive: tmp)
-        XCTAssertTrue(items().contains { $0.title == "Update to Version 2.1.0…" && $0.isEnabled })
+        let model = SwitcherModel(vm: vm)
+        model.open()
+        XCTAssertEqual(model.rows.map(\.profile.name), [profile.name, "Work"])
 
         try await vm.manager.disableAndRestore(targetProfile: profile)
         vm.refreshForWindow()
-        let off = items()
-        XCTAssertTrue(off.contains { $0.title == "Turn On Again…" })
-        XCTAssertFalse(off.contains { $0.title.hasPrefix("Work") }, "nothing to switch to while turned off")
+        model.open()
+        XCTAssertFalse(model.showsProfiles)
+        XCTAssertEqual(model.rows, [], "nothing to switch to while turned off")
+        XCTAssertEqual(vm.frameHex, ProfileTheme.off)
+        var actions: [SwitcherModel.Action] = []
+        model.perform = { actions.append($0) }
+        for key in [SwitcherModel.Key.enter(option: false), .enter(option: true), .command("2"), .command("n")] {
+            XCTAssertTrue(model.handle(key))
+        }
+        XCTAssertEqual(actions, [])
+        XCTAssertTrue(model.handle(.command(",")))
+        XCTAssertEqual(actions, [.settings], "settings are always there")
     }
 
     func testEscStopsEditingWithoutRenaming() async throws {
@@ -404,26 +397,125 @@ final class SignInStatusTests: XCTestCase {
         XCTAssertEqual(AlertText("").title, "")
     }
 
-    func testProfileListForTheShortcut() async throws {
+    func testPanelIsUsedFromTheKeyboard() async throws {
         let (tmp, cleanup) = try TestSupport.makeTempDirectory()
         defer { cleanup() }
         let (vm, first) = try await makeViewModel(in: tmp)
         let work = try vm.manager.createProfile(name: "Work")
+        let elsewhere = try vm.manager.createProfile(name: "Elsewhere")
+        let last = try vm.manager.createProfile(name: "Café")
+        try FileManager.default.removeItem(at: vm.store.desktopDirectory(elsewhere))
         vm.refreshFromDisk()
-        var menu = ProfileListMenu.make(vm)
-        XCTAssertEqual(menu.items.dropFirst().map(\.title), [first.name, "Work"])
-        XCTAssertEqual(menu.items.dropFirst().map(\.keyEquivalent), ["1", "2"])
-        XCTAssertEqual(menu.items.map(\.state), [.off, .on, .off])
-        XCTAssertTrue(menu.items[2].isEnabled)
+        await vm.surfaces.refresh()
+        let model = SwitcherModel(vm: vm)
+        var actions: [SwitcherModel.Action] = []
+        model.perform = { actions.append($0) }
+        func press(_ keys: SwitcherModel.Key...) -> [SwitcherModel.Action] {
+            actions = []
+            for key in keys { XCTAssertTrue(model.handle(key), "\(key)") }
+            return actions
+        }
 
-        // As a click does it, but without NSApp, which tests don't have.
-        let item = menu.items[2]
-        _ = try XCTUnwrap(item.target).perform(XCTUnwrap(item.action))
-        await eventually("switched") { vm.store.activeProfileID == work.id && !vm.isSwitching }
+        model.open()
+        XCTAssertEqual(model.selection, work.id, "Return alone goes to another profile")
+        XCTAssertEqual(press(.enter(option: false)), [.switchTo(work.id)])
+        XCTAssertEqual(press(.enter(option: true)), [.openClaudeCode(work.id)])
 
+        // The one that is not set up here can't be chosen, in any way.
+        _ = press(.down)
+        XCTAssertEqual(model.selection, last.id)
+        model.select(elsewhere.id)
+        XCTAssertEqual(model.selection, last.id)
+        XCTAssertEqual(press(.command("3")), [])
+        _ = press(.down)
+        XCTAssertEqual(model.selection, first.id, "around the end")
+        XCTAssertEqual(press(.enter(option: false)), [.close], "already active")
+        _ = press(.up)
+        XCTAssertEqual(model.selection, last.id)
+
+        // Search ignores case and accents, and keeps the numbers.
+        model.query = "CAFE"
+        XCTAssertEqual(model.rows.map(\.number), [4])
+        XCTAssertEqual(press(.enter(option: false)), [.switchTo(last.id)])
+        model.query = "nobody"
+        XCTAssertNil(model.selection)
+        XCTAssertEqual(press(.enter(option: false), .down), [])
+        XCTAssertEqual(press(.escape), [], "first clears the search")
+        XCTAssertEqual(model.query, "")
+        XCTAssertEqual(press(.escape), [.close])
+
+        XCTAssertEqual(press(.command("2")), [.switchTo(work.id)])
+        XCTAssertEqual(press(.command("9")), [])
+        XCTAssertEqual(
+            press(.command(","), .command("n"), .command("w"), .command("q")), [.settings, .newProfile, .close, .quit])
+        XCTAssertFalse(model.handle(.command("v")), "paste is for the search field")
+
+        // Nothing else while a switch is under way.
         vm.isSwitching = true
-        menu = ProfileListMenu.make(vm)
-        XCTAssertFalse(menu.items[1].isEnabled)
+        XCTAssertEqual(press(.command("2")), [])
+        vm.isSwitching = false
+        model.progress = work
+        XCTAssertEqual(press(.escape, .enter(option: false), .command("q")), [])
+    }
+
+    func testTheWindowKeepsASmallestSize() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, _) = try await makeViewModel(in: tmp)
+        let window = AppShell.makeWindow(vm)
+        window.layoutIfNeeded()
+        XCTAssertEqual(window.frame.size, CGSize(width: 860, height: 660))
+        await eventually("smallest size known") { window.contentMinSize.width >= 760 }
+        window.setFrame(CGRect(x: 0, y: 0, width: 293, height: 300), display: false)
+        await eventually("grows back") { window.frame.width >= 760 && window.frame.height >= 520 }
+    }
+
+    func testPanelOpensBelowTheIcon() {
+        let main = (
+            frame: CGRect(x: 0, y: 0, width: 1512, height: 982), visible: CGRect(x: 0, y: 0, width: 1512, height: 948)
+        )
+        let second = (
+            frame: CGRect(x: 1512, y: 100, width: 1920, height: 1080),
+            visible: CGRect(x: 1512, y: 100, width: 1920, height: 1056)
+        )
+        func place(_ icon: CGRect, _ pointer: CGPoint? = nil) -> CGPoint? {
+            SwitcherController.place(below: icon, pointer: pointer, screens: [main, second])
+        }
+        XCTAssertEqual(place(CGRect(x: 900, y: 950, width: 80, height: 32)), CGPoint(x: 900, y: 943))
+        XCTAssertEqual(
+            place(CGRect(x: 1480, y: 950, width: 30, height: 32)),
+            CGPoint(x: 1512 - SwitcherView.width - 8, y: 943), "stays on the screen")
+        XCTAssertEqual(place(CGRect(x: 2000, y: 1156, width: 80, height: 24)), CGPoint(x: 2000, y: 1151))
+
+        // What macOS says about an icon that is hidden.
+        let hidden = CGRect(x: 0, y: 0, width: 73, height: 0)
+        XCTAssertNil(place(hidden))
+        XCTAssertNil(place(CGRect(x: 0, y: -11, width: 73, height: 22)))
+        XCTAssertEqual(place(hidden, CGPoint(x: 1000, y: 981)), CGPoint(x: 980, y: 943))
+        XCTAssertNil(place(hidden, CGPoint(x: 1000, y: 400)), "not in a menu bar")
+    }
+
+    func testPanelUnderstandsTheKeyboard() throws {
+        func key(_ code: UInt16, _ modifiers: NSEvent.ModifierFlags = [], _ characters: String = "") throws
+            -> SwitcherModel.Key?
+        {
+            let event = try XCTUnwrap(
+                NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0,
+                    context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false,
+                    keyCode: code))
+            return SwitcherPanel.key(for: event)
+        }
+        // Arrow keys always come with these two.
+        let arrow: NSEvent.ModifierFlags = [.numericPad, .function]
+        XCTAssertEqual(try key(126, arrow), .up)
+        XCTAssertEqual(try key(125, arrow), .down)
+        XCTAssertEqual(try key(36), .enter(option: false))
+        XCTAssertEqual(try key(76, .option), .enter(option: true))
+        XCTAssertEqual(try key(53), .escape)
+        XCTAssertEqual(try key(19, .command, "2"), .command("2"))
+        XCTAssertNil(try key(19, [], "2"), "goes to the search field")
+        XCTAssertNil(try key(125, [.shift, .numericPad, .function]))
     }
 
     func testOpenClaudeCodeRunsTheProfileWithoutSwitching() async throws {

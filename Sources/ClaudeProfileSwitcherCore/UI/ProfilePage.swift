@@ -50,7 +50,9 @@ struct ProfilePage: View {
                         Text(profile.name)
                             .font(.friendly(.largeTitle, .bold))
                             .lineLimit(2)
+                            .minimumScaleFactor(0.6)
                             .fixedSize(horizontal: false, vertical: true)
+                            .help(profile.name)
                             .accessibilityAddTraits(.isHeader)
                             .onTapGesture { isEditing = true }
                         Button {

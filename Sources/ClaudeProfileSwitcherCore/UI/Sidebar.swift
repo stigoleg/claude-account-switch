@@ -82,15 +82,7 @@ private struct ProfileItem: View {
                     name: profile.name, hex: profile.colorHex, isActive: isActive, size: 18,
                     ring: vm.isBusy(profile) ? .busy : .none, onFrame: true
                 )
-                .background {
-                    if isActive {
-                        GeometryReader { space in
-                            let frame = space.frame(in: .global)
-                            Color.clear.preference(
-                                key: ActiveOrbPosition.self, value: CGPoint(x: frame.midX, y: frame.midY))
-                        }
-                    }
-                }
+                .reportsPosition(when: isActive)
                 Text(profile.name).lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 0)
                 if vm.layoutHealth == .healthy, let note = vm.signInNote(for: profile) {

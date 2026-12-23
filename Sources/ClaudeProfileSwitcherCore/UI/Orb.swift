@@ -127,6 +127,8 @@ struct Card<Content: View>: View {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(.primary.opacity(contrast == .increased ? 0.5 : 0), lineWidth: 1)
             }
+            // VoiceOver reads one card at a time, also when two are side by side.
+            .accessibilityElement(children: .contain)
     }
 }
 
