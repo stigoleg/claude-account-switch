@@ -451,9 +451,13 @@ final class SignInStatusTests: XCTestCase {
                 to: vm.store.cliDirectory(profile).appendingPathComponent("test-usage-answer.jsonl"), atomically: true,
                 encoding: .utf8)
         }
-        for (index, profile) in profiles.enumerated() where profile.name != "No limits" {
+        for (index, profile) in profiles.enumerated() where profile.name != "Fifth" {
             try answer(profile, 10 + index)
         }
+        // Signed in with an API key, for one.
+        try #"{"type":"assistant","message":{}}"#.write(
+            to: vm.store.cliDirectory(profiles[3]).appendingPathComponent("test-usage-answer.jsonl"), atomically: true,
+            encoding: .utf8)
         for profile in profiles where profile.name != "Signed out" {
             try "{}".write(
                 to: vm.store.cliDirectory(profile).appendingPathComponent(".credentials.json"), atomically: true,
@@ -461,11 +465,14 @@ final class SignInStatusTests: XCTestCase {
         }
         XCTAssertEqual(vm.missingLimits(for: first), .asking)
         vm.refreshLoginStatuses()
-        await eventually("signed out") { vm.status(for: profiles[2]).cli.state == .signedOut }
+        await eventually("all signed in, or out") {
+            profiles.allSatisfy { vm.status(for: $0).cli.state == ($0.id == profiles[2].id ? .signedOut : .signedIn) }
+        }
         await vm.refreshUsage()
         XCTAssertEqual(
-            profiles.map { vm.planUsage[$0.id]?.fiveHour?.usedPercentage }, [10, 11, nil, nil, 14],
+            profiles.map { vm.planUsage[$0.id]?.fiveHour?.usedPercentage }, [10, 11, nil, nil, nil],
             "also of profiles that are not in use")
+        XCTAssertEqual(vm.missingLimits(for: profiles[4]), .failed, "not the same as having none")
         XCTAssertEqual(vm.missingLimits(for: profiles[2]), .signedOut)
         XCTAssertEqual(vm.missingLimits(for: profiles[3]), MissingLimits.none)
         XCTAssertEqual(vm.ring(for: first), .usage([0.1, nil]), "the weekly ring keeps its place")
@@ -490,6 +497,121 @@ final class SignInStatusTests: XCTestCase {
         try await vm.manager.signOut(first, surfaces: [.cli])
         vm.refreshFromDisk()
         XCTAssertNil(vm.planUsage[first.id])
+    }
+
+    /// Files that `TestModeClaudeCodeRunner` reads and leaves.
+    private struct Asking {
+        let folder: URL
+        var wasAsked: Bool {
+            FileManager.default.fileExists(atPath: folder.appendingPathComponent("test-usage-asked").path)
+        }
+
+        func signIn() throws { try write("{}", ".credentials.json") }
+        func account(_ id: String) throws { try write(#"{"oauthAccount":{"accountUuid":"\#(id)"}}"#, ".claude.json") }
+        func answer(_ percent: Int) throws {
+            try write(
+                #"{"usage_report":{"rate_limits":{"limits":[{"kind":"session","percent":\#(percent),"resets_at":null}]}}}"#,
+                "test-usage-answer.jsonl")
+        }
+        func hold() throws { try write("", "test-usage-wait") }
+        func release() { remove("test-usage-wait") }
+        func forgetQuestion() { remove("test-usage-asked") }
+
+        private func write(_ text: String, _ name: String) throws {
+            try text.write(to: folder.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        }
+        private func remove(_ name: String) {
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
+        }
+    }
+
+    func testNothingIsMovedWhileClaudeCodeIsAsked() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, _) = try await makeViewModel(in: tmp)
+        for name in ["B", "C", "D", "E"] { try vm.createProfile(named: name, colorHex: "#654321") }
+        let profiles = vm.store.profiles
+        let asking = profiles.map { Asking(folder: vm.store.cliDirectory($0)) }
+        for (index, one) in asking.enumerated() {
+            try one.signIn()
+            try one.answer(index)
+            try one.hold()
+        }
+        vm.refreshLoginStatuses()
+        let looking = Task { await vm.refreshUsage() }
+        await eventually("asked") { asking.filter(\.wasAsked).count == 3 }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(asking.map(\.wasAsked), [true, true, true, false, false], "each is a whole Claude Code")
+
+        vm.delete(profiles[1])
+        XCTAssertTrue(vm.isSwitching)
+        XCTAssertEqual(vm.store.profiles.count, 5, "Claude Code would make its folder anew")
+        for one in asking { one.release() }
+        await looking.value
+        await eventually("deleted") { !vm.isSwitching }
+        XCTAssertNil(vm.lastError)
+        XCTAssertEqual(vm.store.profiles.map(\.name), [profiles[0].name, "C", "D", "E"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: asking[1].folder.path))
+        XCTAssertEqual(asking.map(\.wasAsked), [true, false, true, false, false], "the others don't start any more")
+
+        vm.sheet = .copyConfig(profiles[0])
+        await vm.refreshUsage()
+        XCTAssertFalse(asking[3].wasAsked, "it changes a file that is compared")
+        vm.sheet = nil
+        await vm.refreshUsage()
+        XCTAssertEqual(vm.store.profiles.map { vm.planUsage[$0.id]?.fiveHour?.usedPercentage }, [0, 2, 3, 4])
+    }
+
+    func testLimitsFollowTheAccount() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, profile) = try await makeViewModel(in: tmp)
+        let asking = Asking(folder: vm.store.cliDirectory(profile))
+        try asking.answer(77)
+        await vm.refreshUsage()
+        XCTAssertFalse(asking.wasAsked, "nobody knows yet whether it is signed in")
+        XCTAssertEqual(vm.missingLimits(for: profile), .asking)
+        vm.refreshLoginStatuses()
+        await eventually("signed out") { vm.status(for: profile).cli.state == .signedOut }
+        await vm.refreshUsage()
+        XCTAssertFalse(asking.wasAsked)
+
+        // Someone looks, so the numbers come at once.
+        try asking.account("a")
+        try asking.hold()
+        try asking.signIn()
+        vm.refreshLoginStatuses()
+        await eventually("asked") { asking.wasAsked }
+        // Another one signs in before the answer is there.
+        try asking.account("b")
+        asking.forgetQuestion()
+        asking.release()
+        await vm.refreshUsage()
+        XCTAssertNil(vm.planUsage[profile.id], "it is about the first account")
+        try asking.answer(12)
+        await vm.refreshUsage()
+        XCTAssertTrue(asking.wasAsked, "does not wait five minutes")
+        XCTAssertEqual(vm.planUsage[profile.id]?.fiveHour?.usedPercentage, 12)
+
+        // Also when nothing was being asked.
+        try asking.account("c")
+        try asking.answer(5)
+        await vm.refreshUsage()
+        XCTAssertEqual(vm.planUsage[profile.id]?.fiveHour?.usedPercentage, 5)
+    }
+
+    func testVoiceOverHearsUsageOfAProfileThatIsNotSignedInToDesktop() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, profile) = try await makeViewModel(in: tmp)
+        let asking = Asking(folder: vm.store.cliDirectory(profile))
+        try asking.signIn()
+        try asking.answer(30)
+        vm.refreshLoginStatuses()
+        await vm.refreshUsage()
+        XCTAssertEqual(vm.menuNote(for: profile), "Not signed in to Claude Desktop")
+        let spoken = try XCTUnwrap(vm.spokenNote(for: profile))
+        XCTAssertTrue(spoken.hasPrefix("Not signed in to Claude Desktop, 70% left ("), spoken)
     }
 
     /// Below the list, until someone goes to another profile.

@@ -154,7 +154,9 @@ final class SwitcherModel {
         hasLooked = true
         let profile = choices[next].profile
         // VoiceOver stays in the search field, so say where the arrows went.
-        announce(vm.isActive(profile) ? "\(profile.name), active" : profile.name)
+        announce(
+            [profile.name, vm.isActive(profile) ? "active" : nil, vm.spokenNote(for: profile)].compactMap { $0 }
+                .joined(separator: ", "))
     }
 }
 

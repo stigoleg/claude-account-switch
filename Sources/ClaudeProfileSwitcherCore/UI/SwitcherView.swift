@@ -182,7 +182,9 @@ private struct SwitcherRow: View {
         .help(isActive ? "" : "Switch to \(profile.name)")
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(profile.name)
-        .accessibilityValue([isActive ? "Active" : nil, note].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityValue(
+            [isActive ? "Active" : nil, vm.spokenNote(for: profile)].compactMap { $0 }.joined(separator: ", ")
+        )
         .accessibilityAddTraits(isActive ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction { model.choose(profile.id) }
     }

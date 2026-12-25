@@ -72,14 +72,18 @@ struct LimitMeters: View {
             name: name, ring: RingKey(index: ring, count: 2), used: (limit?.usedPercentage ?? 0) / 100,
             usedText: limit?.usedText, leftText: limit?.leftText,
             // It was reset since, or doesn't count for this account right now.
-            note: limit.map { "Resets \(PlanUsage.time($0.resetsAt))" } ?? "Claude Code has no number for it now")
+            note: limit.map { $0.resetsAt.map { "Resets \(PlanUsage.time($0))" } ?? "No reset time yet" }
+                ?? "Claude Code has no number for it now")
     }
 
     private func meter(_ spend: PlanUsage.Spend) -> some View {
         let period = spend.period.map { " \($0.now)" } ?? ""
         let hasLimit = spend.usedPercentage != nil
         let limit = spend.limitText.map { "The limit is \($0). " } ?? ""
-        let resets = spend.resetsAt.map { "Resets \(PlanUsage.time($0))" } ?? "Starts over next month"
+        let resets =
+            spend.isPaused
+            ? "Can’t be used right now"
+            : spend.resetsAt.map { "Resets \(PlanUsage.time($0))" } ?? "Starts over next month"
         return Meter(
             name: hasLimit ? "Spend limit\(period)" : "Spent\(period)",
             ring: hasLimit && !usage.hasPlanLimits ? RingKey(index: 0, count: 1) : nil,
@@ -93,12 +97,20 @@ struct LimitMeters: View {
 struct UsageDetails: View {
     @Bindable var vm: AppViewModel
     let profile: Profile
+    var nameLines = 1
+
+    /// As tall for every profile, so that nothing moves under the pointer.
+    private var tallest: PlanUsage {
+        var usage = PlanUsage(fiveHour: .init(usedPercentage: 0, resetsAt: .now), readAt: .now)
+        usage.spend = vm.planUsage.values.first { $0.hasPlanLimits && $0.spend != nil }?.spend
+        return usage
+    }
 
     var body: some View {
         let usage = vm.planUsage[profile.id]
         VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("Usage of \(profile.name)").font(.friendly(.body)).lineLimit(1)
+                Text("Usage of \(profile.name)").font(.friendly(.body)).lineLimit(nameLines)
                 Spacer(minLength: 0)
                 if let usage {
                     Text("As of \(PlanUsage.time(usage.readAt))").font(.subheadline).foregroundStyle(.secondary)
@@ -106,10 +118,8 @@ struct UsageDetails: View {
                 }
             }
             .accessibilityElement(children: .combine)
-            // As tall for every profile, so that nothing moves under the pointer.
             ZStack(alignment: .topLeading) {
-                LimitMeters(usage: PlanUsage(fiveHour: .init(usedPercentage: 0, resetsAt: .now), readAt: .now))
-                    .hidden()
+                LimitMeters(usage: tallest, spacing: 16).hidden()
                 if let usage {
                     LimitMeters(usage: usage, spacing: 16)
                 } else {
@@ -175,14 +185,20 @@ struct UsageOnHover: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .help(vm.showsPins(of: profile) ? "" : profile.name)
             .onHover { isHovered = $0 }
             .task(id: isHovered) {
                 // Not while the pointer only passes by.
                 if isHovered { try? await Task.sleep(for: .seconds(0.4)) }
-                if !Task.isCancelled { isShown = isHovered && vm.showsPins(of: profile) }
+                if !Task.isCancelled { isShown = isHovered && vm.showsPins(of: profile) && vm.sheet == nil }
             }
+            // The page has the same, and a sheet or a closed window hides the row
+            // without the pointer leaving it.
+            .onChange(of: vm.page) { isHovered = false }
+            .onChange(of: vm.sheet) { isHovered = false }
+            .onChange(of: vm.profilesWindowVisible) { isHovered = false }
             .popover(isPresented: $isShown, arrowEdge: .trailing) {
-                UsageDetails(vm: vm, profile: profile).frame(width: 320).modifier(OnPage(isPopover: true))
+                UsageDetails(vm: vm, profile: profile, nameLines: 3).frame(width: 320).modifier(OnPage(isPopover: true))
                     .background { PointerPassesThrough() }
                     .themed(vm.palette(for: profile.colorHex))
             }

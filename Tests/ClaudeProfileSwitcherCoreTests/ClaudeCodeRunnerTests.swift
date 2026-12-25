@@ -54,7 +54,8 @@ final class ClaudeCodeRunnerTests: XCTestCase {
         let (root, cleanup) = try TestSupport.makeTempDirectory()
         defer { cleanup() }
         let claude = try makeClaude(
-            #"printf '%s\n' "$CLAUDE_CONFIG_DIR" "$CLAUDE_CODE_PLUGIN_CACHE_DIR" "$(pwd -P)" "$(ls -A | wc -l)" "$@""#,
+            #"printf '%s\n' "$CLAUDE_CONFIG_DIR" "$CLAUDE_CODE_PLUGIN_CACHE_DIR" "$(pwd -P)" "#
+                + #""$DISABLE_AUTOUPDATER" "$@""#,
             in: root)
         let runner = ClaudeCodeRunner(candidates: [claude], timeout: 10)
         let output = try await runner.usageReport(configDirectory: root)
@@ -63,6 +64,9 @@ final class ClaudeCodeRunnerTests: XCTestCase {
         let plugins = URL(fileURLWithPath: lines[1]).resolvingSymlinksInPath().path
         XCTAssertFalse(plugins.hasPrefix(root.resolvingSymlinksInPath().path))
         XCTAssertEqual(URL(fileURLWithPath: lines[2]).resolvingSymlinksInPath().path, plugins)
+        XCTAssertEqual(lines[3], "1")
+        // Without it, Claude Code deletes old sessions when it runs for some seconds.
+        XCTAssertEqual(lines[try XCTUnwrap(lines.firstIndex(of: "--settings")) + 1], #"{"cleanupPeriodDays":3650}"#)
         for argument in ["-p", "--safe-mode", "--no-session-persistence", "/usage"] {
             XCTAssertTrue(lines.contains(argument), argument)
         }

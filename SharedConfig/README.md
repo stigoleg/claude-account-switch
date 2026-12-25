@@ -113,9 +113,10 @@ Because CLAUDE.md, agents, and skills are symlinks, they cannot drift: editing
 the repo and running `install.sh` updates every profile at once.
 
 The status line shows the profile's name when there is more than one. It also
-saves the `rate_limits` that Claude Code gives it (Pro, Max and Ultra only) to
-`cli/.claude-profile-usage.json`, where the app reads them. The file has
-percentages and times, nothing about the account, and stays in the profile.
+saves the `rate_limits` that Claude Code gives it (Pro, Max and Ultra, or a
+company gateway with a spend limit) to `cli/.claude-profile-usage.json`, where
+the app reads them. The file has percentages, times and a gateway's amounts,
+nothing about the account, and stays in the profile.
 
 ## Permissions (yolo mode)
 

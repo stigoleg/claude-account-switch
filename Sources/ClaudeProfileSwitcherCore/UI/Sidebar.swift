@@ -56,8 +56,12 @@ struct Sidebar: View {
         // The window keeps its views when it is closed.
         .task(id: vm.profilesWindowVisible) {
             while vm.profilesWindowVisible, !Task.isCancelled {
-                await vm.refreshUsage()
-                try? await Task.sleep(for: .seconds(30))
+                // Nobody looks while it is minimized or behind other windows.
+                let isSeen = NSApp.windows.contains {
+                    $0.styleMask.contains(.titled) && $0.occlusionState.contains(.visible)
+                }
+                if isSeen { await vm.refreshUsage() }
+                try? await Task.sleep(for: .seconds(isSeen ? 30 : 3))
             }
         }
     }
@@ -108,7 +112,7 @@ private struct ProfileItem: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(profile.name)
         .accessibilityValue(
-            [isActive ? "Active" : nil, vm.layoutHealth == .healthy ? vm.menuNote(for: profile) : nil]
+            [isActive ? "Active" : nil, vm.layoutHealth == .healthy ? vm.spokenNote(for: profile) : nil]
                 .compactMap { $0 }.joined(separator: ", ")
         )
         .accessibilityAddTraits(isShown ? [.isButton, .isSelected] : .isButton)
