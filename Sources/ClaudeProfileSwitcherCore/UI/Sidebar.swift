@@ -19,7 +19,12 @@ struct Sidebar: View {
             .scrollBounceBehavior(.basedOnSize)
 
             if vm.isWaitingForClaudeCode {
-                ProgressLabel("Waiting for Claude Code…").padding(.horizontal, 20).padding(.bottom, 6)
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Waiting for Claude Code…").font(.callout).foregroundStyle(theme.onFrameSecondary.color)
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 6)
             }
             Group {
                 Button {
@@ -58,13 +63,15 @@ struct Sidebar: View {
         .accessibilityLabel("Profiles")
         // The window keeps its views when it is closed.
         .task(id: vm.profilesWindowVisible) {
+            // It was just opened, which macOS takes a moment to notice.
+            var isSeen = true
             while vm.profilesWindowVisible, !Task.isCancelled {
-                // Nobody looks while it is minimized or behind other windows.
-                let isSeen = NSApp.windows.contains {
-                    $0.styleMask.contains(.titled) && $0.occlusionState.contains(.visible)
-                }
                 if isSeen { await vm.refreshUsage() }
                 try? await Task.sleep(for: .seconds(isSeen ? 30 : 3))
+                // Nobody looks while it is minimized or behind other windows.
+                isSeen = NSApp.windows.contains {
+                    $0.styleMask.contains(.titled) && $0.occlusionState.contains(.visible)
+                }
             }
         }
     }
