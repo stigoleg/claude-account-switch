@@ -35,9 +35,15 @@ public protocol ClaudeCodeRunning: Sendable {
     func logout(configDirectory: URL?) async throws
     /// Run an arbitrary `claude` subcommand against one profile's config dir.
     func runCommand(_ arguments: [String], configDirectory: URL, timeout: TimeInterval) async throws
+    /// What Claude Code prints for `/usage`, for `PlanUsage` to read.
+    func usageReport(configDirectory: URL) async throws -> Data
 }
 
 extension ClaudeCodeRunning {
+    public func usageReport(configDirectory: URL) async throws -> Data {
+        throw ClaudeCodeRunnerError.executableNotFound
+    }
+
     public func runCommand(_ arguments: [String], configDirectory: URL, timeout: TimeInterval) async throws {
         throw ClaudeCodeRunnerError.executableNotFound
     }
@@ -79,15 +85,35 @@ public struct ClaudeCodeRunner: ClaudeCodeRunning, Sendable {
             try await run(arguments: arguments, configDirectory: configDirectory, timeout: timeout))
     }
 
+    /// Uses no tokens, saves no session, and runs none of the user's hooks.
+    public func usageReport(configDirectory: URL) async throws -> Data {
+        let empty = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ClaudeProfileSwitcher-usage", isDirectory: true)
+        try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+        let output = try await run(
+            arguments: [
+                "-p", "--safe-mode", "--no-session-persistence", "--output-format", "stream-json", "--verbose",
+                "/usage",
+            ], configDirectory: configDirectory,
+            // Claude Code tidies its plugins at every start like this one, and
+            // may remove some that are only turned off. Let it tidy an empty folder.
+            adding: ["CLAUDE_CODE_PLUGIN_CACHE_DIR": empty.path, "DISABLE_AUTOUPDATER": "1"], directory: empty,
+            timeout: 30)
+        try Self.requireSuccess(output)
+        return output.stdout
+    }
+
     private func run(
-        arguments: [String], configDirectory: URL?, timeout: TimeInterval? = nil
+        arguments: [String], configDirectory: URL?, adding: [String: String] = [:], directory: URL? = nil,
+        timeout: TimeInterval? = nil
     ) async throws -> Subprocess.Output {
         guard let executable = executableURL() else { throw ClaudeCodeRunnerError.executableNotFound }
         var environment = ProcessInfo.processInfo.environment
         environment["CLAUDE_CONFIG_DIR"] = configDirectory?.path
         environment["CLAUDE_PROFILE_SWITCHER_DISPATCHED"] = nil
+        environment.merge(adding) { $1 }
         let output = try await Subprocess.runInBackground(
-            executable, arguments, environment: environment, timeout: timeout ?? self.timeout)
+            executable, arguments, environment: environment, directory: directory, timeout: timeout ?? self.timeout)
         if output.timedOut { throw ClaudeCodeRunnerError.timedOut }
         return output
     }

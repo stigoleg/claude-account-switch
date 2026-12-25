@@ -24,7 +24,7 @@ struct ProfilePage: View {
                         app("Claude Code", "terminal", .cli, installed: vm.surfaces.cli != .notInstalled)
                     }
                     .fixedSize(horizontal: false, vertical: true)
-                    UsageCard(vm: vm, profile: profile, canChange: canChange)
+                    UsageCard(vm: vm, profile: profile)
                     ProfileFolders(vm: vm, profile: profile)
                 }
                 more
@@ -41,7 +41,7 @@ struct ProfilePage: View {
 
     private var hero: some View {
         HStack(alignment: .center, spacing: 18) {
-            Orb(name: profile.name, hex: profile.colorHex, isActive: isActive, size: 84, ring: ring)
+            Orb(name: profile.name, hex: profile.colorHex, isActive: isActive, size: 84, ring: vm.ring(for: profile))
             if isEditing {
                 ProfileEditor(vm: vm, profile: profile) { isEditing = false }
             } else {
@@ -71,11 +71,6 @@ struct ProfilePage: View {
                 nextStep
             }
         }
-    }
-
-    private var ring: Orb.Ring {
-        if vm.isBusy(profile) { return .busy }
-        return vm.planUsage[profile.id]?.fiveHour.map { .usage($0.usedPercentage / 100) } ?? .none
     }
 
     private var status: String {

@@ -5,8 +5,9 @@ import SwiftUI
 struct Orb: View {
     enum Ring: Equatable {
         case none
-        /// From 0 to 1.
-        case usage(Double)
+        /// From 0 to 1, the outer ring first. Nil keeps the place of a limit
+        /// that is not known, so that a ring always means the same.
+        case usage([Double?])
         case busy
     }
 
@@ -17,24 +18,39 @@ struct Orb: View {
     var ring = Ring.none
     /// On the colored frame instead of the page.
     var onFrame = false
+    @Environment(\.theme) private var surroundings
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
 
-    private var hasRing: Bool { ring != .none }
     private var lineWidth: CGFloat { max(2, size / 14) }
+    private var ringWidth: CGFloat { lineWidth * 1.5 }
+    private var ringCount: Int {
+        switch ring {
+        case .none: return 0
+        case .usage(let limits): return limits.count
+        case .busy: return 1
+        }
+    }
+    /// Without the rings and the space around them.
+    private var inset: CGFloat { ringCount == 0 ? 0 : CGFloat(ringCount) * ringWidth + lineWidth / 2 }
 
     var body: some View {
         // Its own color, also where another profile's is used around it.
         let theme = ProfileTheme(hex: hex, dark: colorScheme == .dark, increasedContrast: contrast == .increased)
         let color = (onFrame ? theme.frameMark : theme.mark).color
+        // The usual one is as light as the frame.
+        let track = onFrame ? surroundings.onFrame.color.opacity(0.16) : theme.track.color
         ZStack {
             switch ring {
             case .none: EmptyView()
-            case .usage(let used): UsageRing(used: used, color: color, track: theme.track.color, lineWidth: lineWidth)
-            case .busy: BusyRing(color: color, track: theme.track.color, lineWidth: lineWidth)
+            case .usage(let limits):
+                ForEach(Array(limits.enumerated()), id: \.offset) { index, used in
+                    UsageRing(used: used ?? 0, color: color, track: track, lineWidth: lineWidth)
+                        .padding(CGFloat(index) * ringWidth)
+                }
+            case .busy: BusyRing(color: color, track: track, lineWidth: lineWidth)
             }
-            circle(theme, color)
-                .padding(hasRing ? lineWidth * 2 : 0)
+            circle(theme, color).padding(inset)
         }
         .frame(width: size, height: size)
         .animation(.snappy, value: isActive)
@@ -44,12 +60,17 @@ struct Orb: View {
 
     private func circle(_ theme: ProfileTheme, _ color: Color) -> some View {
         Circle()
-            .fill(isActive ? color : .clear)
-            .strokeBorder(color, lineWidth: isActive ? 0 : lineWidth)
+            // Between rings, an open circle would look like one more of them.
+            .fill(isActive ? color : ringCount == 0 ? .clear : color.opacity(0.18))
+            .strokeBorder(color, lineWidth: isActive ? 0 : ringCount == 0 ? lineWidth : lineWidth / 2)
             .overlay {
-                if size >= 26 {
+                // The same for every circle of a list, whatever is around it.
+                if size >= 32 {
+                    let inside = size - 2 * inset
                     Text(name.prefix(1).uppercased())
-                        .font(.system(size: size * (hasRing ? 0.36 : 0.44), weight: .semibold, design: .rounded))
+                        .font(
+                            .system(size: inside * (ringCount == 0 ? 0.44 : 0.52), weight: .semibold, design: .rounded)
+                        )
                         .foregroundStyle(isActive ? theme.onMark.color : color)
                 }
             }
@@ -69,6 +90,8 @@ private struct UsageRing: View {
                 .trim(from: 0, to: min(max(used, 0), 1))
                 .stroke(color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
                 .rotationEffect(.degrees(-90))
+                // The round end alone would be a dot.
+                .opacity(used > 0 ? 1 : 0)
         }
     }
 }

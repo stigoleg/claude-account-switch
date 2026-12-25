@@ -53,7 +53,7 @@ Or download the notarized `.dmg` or `.zip` from the [latest release](https://git
 
 ## Features
 
-The window and the panel have the color of the active profile, so you can see at a glance who you are. If you prefer the same colors all the time, choose a [theme](#themes). A filled circle is the active profile, an open circle is one you can switch to, and the ring around it shows how much of the 5-hour limit is used.
+The window and the panel have the color of the active profile, so you can see at a glance who you are. If you prefer the same colors all the time, choose a [theme](#themes). A filled circle is the active profile, an open circle is one you can switch to. The rings around it show how much is used: the outer one of the 5-hour limit, the inner one of the weekly limit. Accounts with a spend limit instead have one ring. Rest the pointer on a profile to see the numbers.
 
 **The panel.** Opens from the icon in the menu bar. Type to search, press Return to switch, or use the keys below. It shows the progress while Claude Desktop closes and opens again.
 
@@ -103,10 +103,11 @@ Pins that were made this way show up on the page after you have used `claude` th
 
 `list`, `current` and `pins` take `--json` for use in scripts.
 
-**Usage.** The profile's page shows limits and tokens. The panel shows them for the active profile.
+**Usage.** Every profile has rings that show how much is used, in the window and in the panel. The numbers are on the profile's page, next to a profile in the window when you rest the pointer on it, and below the list in the panel, for the profile you point at or go to with the arrow keys.
 
-- **Limits:** how much is used and left of the 5-hour and weekly limits, and when they reset, for Pro, Max and Ultra accounts. The numbers come from the status line in the shared Claude setup below, so they need that setup and update only while you use Claude Code in a terminal. The time next to them says how old they are.
-- **Tokens:** how many you used today and in the last 7 days. The app counts them from the history of that profile's terminal sessions on this Mac. What Claude reuses from its cache is shown apart. Claude says how much is left only in percent, so the app can't show it in tokens.
+- **Limits:** how much is used and left of the 5-hour and weekly limits, and when they reset. While the window is open, and when you open the panel, the app has Claude Code ask for them with each profile's own sign-in, at most every five minutes. That uses no tokens and needs a recent Claude Code. The shared Claude setup below also updates them while you work in a terminal. The time next to them says how old they are.
+- **Spend limits:** Team and Enterprise accounts, and Claude Code behind a company gateway, show what is spent and left in money. If your account is billed only by use, the app shows what Claude Code last saved. Claude Code updates that now and then while you use it in a terminal, and when you type `/usage` there. A limit for the whole organization is not included, because Claude Code doesn't tell it.
+- **Tokens:** how many you used today and in the last 7 days. The app counts them from the history of that profile's terminal sessions on this Mac. What Claude reuses from its cache is shown apart. Claude says how much is left only in percent or money, so the app can't show it in tokens.
 
 **iCloud sync.** Keeps the names, colors and deletions of your profiles the same on all your Macs. Sign-ins never sync, and a profile deleted on another Mac is not removed here without asking.
 
@@ -138,7 +139,7 @@ Pins that were made this way show up on the page after you have used `claude` th
 
 ## Privacy
 
-Profile data stays on disk with normal permissions, as with Claude's own defaults. iCloud sync carries metadata only. To count tokens, the app reads Claude Code's session files on your Mac, and keeps only the numbers, in memory. The app asks GitHub for the newest release when it opens and once a day; it sends nothing about you or your profiles, but GitHub sees your IP address, as with any web request. Turn this off in Settings → General → Updates. The app isn't sandboxed, because managing files outside its own container is its job. Releases are Developer ID signed, hardened and notarized, with SHA-256 checksums and an SPDX SBOM. An update is installed only if it has the same developer signature as the app you run and is notarized by Apple.
+Profile data stays on disk with normal permissions, as with Claude's own defaults. iCloud sync carries metadata only. To count tokens, the app reads Claude Code's session files on your Mac, and keeps only the numbers, in memory. To show your limits, it starts Claude Code, which asks Anthropic with its own sign-in; the app never reads the sign-in, and saves only the limits, in the profile. The app asks GitHub for the newest release when it opens and once a day; it sends nothing about you or your profiles, but GitHub sees your IP address, as with any web request. Turn this off in Settings → General → Updates. The app isn't sandboxed, because managing files outside its own container is its job. Releases are Developer ID signed, hardened and notarized, with SHA-256 checksums and an SPDX SBOM. An update is installed only if it has the same developer signature as the app you run and is notarized by Apple.
 
 ## Development
 

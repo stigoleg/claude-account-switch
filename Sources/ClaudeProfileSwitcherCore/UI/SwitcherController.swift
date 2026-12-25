@@ -178,9 +178,6 @@ final class SwitcherController: NSObject {
         case .close, .switchTo: break
         case .openClaudeCode(let id):
             if let profile = vm.store.profiles.first(where: { $0.id == id }) { vm.chooseFolderForClaudeCode(profile) }
-        case .sharedSetup(let id):
-            guard let profile = vm.store.profiles.first(where: { $0.id == id }) else { return }
-            vm.showWindow(.profile(id), sheet: .sharedSetup(profile))
         case .openDesktop: vm.openClaudeDesktop()
         case .newProfile: vm.showWindow(sheet: .newProfile)
         case .settings: vm.showWindow(.settings(.general))

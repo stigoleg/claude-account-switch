@@ -10,7 +10,6 @@ final class SwitcherModel {
         case close
         case switchTo(UUID)
         case openClaudeCode(UUID)
-        case sharedSetup(UUID)
         case openDesktop, newProfile, settings, repair, setup, update, quit
     }
 
@@ -37,12 +36,16 @@ final class SwitcherModel {
             guard query != oldValue else { return }
             restingPointer = pointer()
             selection = choices.first?.id
+            hasLooked = !query.isEmpty
         }
     }
     private(set) var selection: UUID?
     /// Where the arrow keys went, so that the list can follow. The pointer must
     /// not move it: the next row would slide in under it.
     private(set) var arrowSelection: UUID?
+    /// True once someone went to a profile, with the pointer, the arrow keys or
+    /// a search.
+    private var hasLooked = false
     /// While a switch is under way, and just after it.
     var progress: Profile?
     /// What the screen has room for.
@@ -65,6 +68,12 @@ final class SwitcherModel {
             .filter { words.isEmpty || $0.profile.name.localizedStandardContains(words) }
     }
 
+    /// Whose usage is below the list: the active one until another is looked at.
+    var usageProfile: Profile? {
+        let looked = hasLooked ? rows.first { $0.id == selection }?.profile : nil
+        return looked ?? vm.store.activeProfile
+    }
+
     /// The active one can be chosen too, to open Claude Code with it.
     private var choices: [Row] { rows.filter { vm.isActive($0.profile) || vm.canSwitch(to: $0.profile) } }
 
@@ -72,6 +81,7 @@ final class SwitcherModel {
         query = ""
         progress = vm.store.profiles.first { $0.id == vm.switchingTo }
         arrowSelection = nil
+        hasLooked = false
         restingPointer = pointer()
         // The one you most likely want, so that Return alone switches.
         selection = (choices.first { !vm.isActive($0.profile) } ?? choices.first)?.id
@@ -83,7 +93,9 @@ final class SwitcherModel {
     func hover(_ id: UUID) {
         guard pointer() != restingPointer else { return }
         restingPointer = pointer()
-        if choices.contains(where: { $0.id == id }) { selection = id }
+        guard choices.contains(where: { $0.id == id }) else { return }
+        selection = id
+        hasLooked = true
     }
 
     func choose(_ id: UUID) {
@@ -139,6 +151,7 @@ final class SwitcherModel {
         restingPointer = pointer()
         selection = choices[next].id
         arrowSelection = selection
+        hasLooked = true
         let profile = choices[next].profile
         // VoiceOver stays in the search field, so say where the arrows went.
         announce(vm.isActive(profile) ? "\(profile.name), active" : profile.name)

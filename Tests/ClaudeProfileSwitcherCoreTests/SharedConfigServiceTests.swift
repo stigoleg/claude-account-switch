@@ -90,7 +90,6 @@ final class SharedConfigServiceTests: XCTestCase {
         XCTAssertEqual(settings["model"] as? String, "opus")
         XCTAssertEqual(settings["fallbackModel"] as? [String], ["sonnet"])
         XCTAssertEqual((settings["statusLine"] as? [String: Any])?["command"] as? String, "\(shared)/statusline.sh")
-        XCTAssertTrue(h.service.usesSharedStatusLine(profileID: h.profileID))
         let entries = preToolUse(settings)
         XCTAssertEqual(entries.count, 1)
         XCTAssertEqual(entries.first?["matcher"] as? String, "Agent|Task")
@@ -98,10 +97,6 @@ final class SharedConfigServiceTests: XCTestCase {
         XCTAssertNil(settings["permissions"])
         XCTAssertNil(settings["skipDangerousModePermissionPrompt"])
         XCTAssertEqual(h.service.status(profileID: h.profileID), .installed(yolo: false))
-
-        // Without it, no limits are saved.
-        try writeSettings(settings.merging(["statusLine": ["command": "~/mine.sh"]]) { $1 }, h)
-        XCTAssertFalse(h.service.usesSharedStatusLine(profileID: h.profileID))
     }
 
     func testReinstallIsIdempotent() throws {
@@ -711,10 +706,10 @@ final class StatusLineTests: XCTestCase {
         let now = Date().timeIntervalSince1970
         _ = try run(limits(62.6, resets: now + 3600, week: 41), home: home, configDirectory: home)
         var usage = try XCTUnwrap(PlanUsage.read(cliDirectory: home))
-        XCTAssertEqual(usage.fiveHour?.percentText, "63%")
-        XCTAssertEqual(usage.sevenDay?.percentText, "41%")
+        XCTAssertEqual(usage.fiveHour?.usedText, "63% used")
+        XCTAssertEqual(usage.sevenDay?.usedText, "41% used")
         XCTAssertEqual(usage.readAt.timeIntervalSince1970, now, accuracy: 10)
-        XCTAssertEqual(usage.fiveHour?.leftText, "37%")
+        XCTAssertEqual(usage.fiveHour?.leftText, "37% left")
         XCTAssertTrue(usage.summary().hasPrefix("37% left, weekly 59% left ("), usage.summary())
         XCTAssertEqual(
             try fm.contentsOfDirectory(atPath: home.path).sorted(), [PlanUsage.filename, "tmp"], "no temporary files")
@@ -723,16 +718,16 @@ final class StatusLineTests: XCTestCase {
         _ = try run(limits(70, resets: now + 3600, week: 42), home: home, configDirectory: home, session: "b")
         _ = try run(limits(62.6, resets: now + 3600, week: 41), home: home, configDirectory: home)
         _ = try run(nil, home: home, configDirectory: home)
-        XCTAssertEqual(PlanUsage.read(cliDirectory: home)?.fiveHour?.percentText, "70%")
+        XCTAssertEqual(PlanUsage.read(cliDirectory: home)?.fiveHour?.usedText, "70% used")
 
         // Signed in to another account, with less used.
         _ = try run(limits(1, resets: now + 3000, week: 2), home: home, configDirectory: home, session: "c")
-        XCTAssertEqual(PlanUsage.read(cliDirectory: home)?.fiveHour?.percentText, "1%")
+        XCTAssertEqual(PlanUsage.read(cliDirectory: home)?.fiveHour?.usedText, "1% used")
 
         // The next period starts from the bottom.
         _ = try run(limits(3, resets: now + 20_000, week: 42), home: home, configDirectory: home)
         usage = try XCTUnwrap(PlanUsage.read(cliDirectory: home))
-        XCTAssertEqual(usage.fiveHour?.percentText, "3%")
+        XCTAssertEqual(usage.fiveHour?.usedText, "3% used")
 
         // What was reset since is no longer shown.
         let later = Date(timeIntervalSince1970: now + 30_000)
@@ -752,7 +747,7 @@ final class StatusLineTests: XCTestCase {
             try text.write(to: file, atomically: true, encoding: .utf8)
             XCTAssertNil(PlanUsage.read(cliDirectory: home), text)
             _ = try run(limits(10, resets: resets), home: home, configDirectory: home, session: UUID().uuidString)
-            XCTAssertEqual(PlanUsage.read(cliDirectory: home)?.fiveHour?.percentText, "10%", text)
+            XCTAssertEqual(PlanUsage.read(cliDirectory: home)?.fiveHour?.usedText, "10% used", text)
         }
     }
 }

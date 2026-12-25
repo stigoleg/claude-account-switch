@@ -56,6 +56,9 @@ struct TestModeClaudeCodeRunner: ClaudeCodeRunning {
         try? FileManager.default.removeItem(at: Self.credentials(configDirectory))
     }
     func runCommand(_ arguments: [String], configDirectory: URL, timeout: TimeInterval) async throws {}
+    func usageReport(configDirectory: URL) async throws -> Data {
+        try Data(contentsOf: configDirectory.appendingPathComponent("test-usage-answer.jsonl"))
+    }
 
     /// Stands in for the Terminal window; the "user" finishes after a moment.
     @MainActor

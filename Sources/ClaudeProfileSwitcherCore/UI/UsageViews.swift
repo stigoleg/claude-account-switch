@@ -1,25 +1,49 @@
 import SwiftUI
 
+/// Which of the rings around the profile's circle it is, 0 being the outer one.
+private struct RingKey: View {
+    let index: Int
+    let count: Int
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        ZStack {
+            ForEach(0..<count, id: \.self) { ring in
+                Circle().inset(by: 1).stroke(ring == index ? theme.mark.color : theme.track.color, lineWidth: 2)
+                    .padding(CGFloat(ring) * 3.5)
+            }
+        }
+        .frame(width: 13, height: 13)
+        .accessibilityHidden(true)
+    }
+}
+
 /// One limit: how much is used, how much is left, and when it starts over.
-struct LimitMeter: View {
+private struct Meter: View {
     let name: String
-    /// Nil when it was reset after Claude Code last told about it.
-    let limit: PlanUsage.Limit?
+    var ring: RingKey?
+    /// From 0 to 1. Nil when there is nothing to measure against.
+    var used: Double?
+    var usedText: String?
+    var leftText: String?
+    let note: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(name)
-            UsageBar(used: (limit?.usedPercentage ?? 0) / 100)
-            if let limit {
+            HStack(spacing: 6) {
+                ring
+                Text(name).lineLimit(1)
+            }
+            if let used { UsageBar(used: used) }
+            if let usedText {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text("\(limit.percentText) used").foregroundStyle(.secondary)
+                    Text(usedText).foregroundStyle(.secondary)
                     Spacer(minLength: 0)
-                    Text("\(limit.leftText) left").fontWeight(.semibold)
+                    if let leftText { Text(leftText).fontWeight(.semibold) }
                 }
                 .monospacedDigit()
             }
-            Text(limit.map { "Resets \(PlanUsage.time($0.resetsAt))" } ?? "No new numbers since the last reset")
-                .foregroundStyle(.secondary)
+            Text(note).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .font(.subheadline)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -32,10 +56,136 @@ struct LimitMeters: View {
     var spacing: CGFloat = 24
 
     var body: some View {
-        HStack(alignment: .top, spacing: spacing) {
-            LimitMeter(name: "5-hour limit", limit: usage.fiveHour)
-            LimitMeter(name: "Weekly limit", limit: usage.sevenDay)
+        VStack(alignment: .leading, spacing: 12) {
+            if usage.hasPlanLimits {
+                HStack(alignment: .top, spacing: spacing) {
+                    meter("5-hour limit", usage.fiveHour, ring: 0)
+                    meter("Weekly limit", usage.sevenDay, ring: 1)
+                }
+            }
+            if let spend = usage.spend { meter(spend) }
         }
+    }
+
+    private func meter(_ name: String, _ limit: PlanUsage.Limit?, ring: Int) -> some View {
+        Meter(
+            name: name, ring: RingKey(index: ring, count: 2), used: (limit?.usedPercentage ?? 0) / 100,
+            usedText: limit?.usedText, leftText: limit?.leftText,
+            // It was reset since, or doesn't count for this account right now.
+            note: limit.map { "Resets \(PlanUsage.time($0.resetsAt))" } ?? "Claude Code has no number for it now")
+    }
+
+    private func meter(_ spend: PlanUsage.Spend) -> some View {
+        let period = spend.period.map { " \($0.now)" } ?? ""
+        let hasLimit = spend.usedPercentage != nil
+        let limit = spend.limitText.map { "The limit is \($0). " } ?? ""
+        let resets = spend.resetsAt.map { "Resets \(PlanUsage.time($0))" } ?? "Starts over next month"
+        return Meter(
+            name: hasLimit ? "Spend limit\(period)" : "Spent\(period)",
+            ring: hasLimit && !usage.hasPlanLimits ? RingKey(index: 0, count: 1) : nil,
+            used: spend.usedPercentage.map { $0 / 100 }, usedText: spend.usedText, leftText: spend.leftText,
+            note: hasLimit ? limit + resets : "There is no limit of your own")
+    }
+}
+
+/// Everything in short: in the panel, and next to a profile in the window when
+/// the pointer rests on it.
+struct UsageDetails: View {
+    @Bindable var vm: AppViewModel
+    let profile: Profile
+
+    var body: some View {
+        let usage = vm.planUsage[profile.id]
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("Usage of \(profile.name)").font(.friendly(.body)).lineLimit(1)
+                Spacer(minLength: 0)
+                if let usage {
+                    Text("As of \(PlanUsage.time(usage.readAt))").font(.subheadline).foregroundStyle(.secondary)
+                        .fixedSize()
+                }
+            }
+            .accessibilityElement(children: .combine)
+            // As tall for every profile, so that nothing moves under the pointer.
+            ZStack(alignment: .topLeading) {
+                LimitMeters(usage: PlanUsage(fiveHour: .init(usedPercentage: 0, resetsAt: .now), readAt: .now))
+                    .hidden()
+                if let usage {
+                    LimitMeters(usage: usage, spacing: 16)
+                } else {
+                    Text(vm.missingLimits(for: profile).text).font(.subheadline).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            HStack(spacing: 4) {
+                Text("Tokens used").foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Text(tokens).monospacedDigit()
+            }
+            .font(.subheadline)
+            .accessibilityElement(children: .combine)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Usage of \(profile.name)")
+    }
+
+    private var tokens: String {
+        guard let usage = vm.tokenUsage[profile.id] else { return "Counting…" }
+        return
+            "\(TokenUsage.text(usage.today.total)) today, \(TokenUsage.text(usage.lastSevenDays.total)) in 7 days"
+    }
+}
+
+/// White or dark like the page in the window, so that the bars look the same.
+struct OnPage: ViewModifier {
+    var isPopover = false
+    @Environment(\.theme) private var theme
+
+    func body(content: Content) -> some View {
+        content.background {
+            if isPopover {
+                // Also behind the arrow, which is outside of the content.
+                theme.page.color.padding(-40)
+            } else {
+                RoundedRectangle(cornerRadius: 10, style: .continuous).fill(theme.page.color)
+            }
+        }
+    }
+}
+
+/// Else the popover could take the pointer from the profile it is about, close
+/// for that reason, and open again.
+private struct PointerPassesThrough: NSViewRepresentable {
+    final class PassingView: NSView {
+        override func viewDidMoveToWindow() { window?.ignoresMouseEvents = true }
+    }
+
+    func makeNSView(context: Context) -> PassingView { PassingView() }
+    func updateNSView(_ view: PassingView, context: Context) {}
+}
+
+/// Shows it while the pointer rests on a profile in the window.
+struct UsageOnHover: ViewModifier {
+    @Bindable var vm: AppViewModel
+    let profile: Profile
+    @State private var isHovered = false
+    @State private var isShown = false
+
+    func body(content: Content) -> some View {
+        content
+            .onHover { isHovered = $0 }
+            .task(id: isHovered) {
+                // Not while the pointer only passes by.
+                if isHovered { try? await Task.sleep(for: .seconds(0.4)) }
+                if !Task.isCancelled { isShown = isHovered && vm.showsPins(of: profile) }
+            }
+            .popover(isPresented: $isShown, arrowEdge: .trailing) {
+                UsageDetails(vm: vm, profile: profile).frame(width: 320).modifier(OnPage(isPopover: true))
+                    .background { PointerPassesThrough() }
+                    .themed(vm.palette(for: profile.colorHex))
+            }
     }
 }
 
@@ -43,7 +193,6 @@ struct LimitMeters: View {
 struct UsageCard: View {
     @Bindable var vm: AppViewModel
     let profile: Profile
-    let canChange: Bool
 
     var body: some View {
         let usage = vm.planUsage[profile.id]
@@ -52,29 +201,11 @@ struct UsageCard: View {
             if let usage {
                 LimitMeters(usage: usage)
             } else {
-                missing(vm.missingLimits(for: profile))
+                Text(vm.missingLimits(for: profile).text).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Divider()
             tokens
-        }
-        // The window keeps its views when it is closed.
-        .task(id: vm.profilesWindowVisible) {
-            while vm.profilesWindowVisible, !Task.isCancelled {
-                await vm.refreshUsage()
-                try? await Task.sleep(for: .seconds(30))
-            }
-        }
-    }
-
-    private func missing(_ reason: MissingLimits) -> some View {
-        HStack(spacing: 8) {
-            Text(reason.text).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 8)
-            if let button = reason.button {
-                Button(button) { vm.sheet = .sharedSetup(profile) }
-                    .accessibilityLabel("\(button.dropLast()) the shared Claude setup")
-                    .disabled(!canChange || !vm.sharedConfig.isAvailable)
-            }
         }
     }
 
@@ -93,7 +224,7 @@ struct UsageCard: View {
             row("Written by Claude", usage, \.written)
             row("Reused from cache, not in the total", usage, \.reused).foregroundStyle(.secondary)
             Text(
-                "Counted from this profile’s Claude Code sessions in a terminal on this Mac. Claude says how much is left in percent, not in tokens."
+                "Counted from this profile’s Claude Code sessions in a terminal on this Mac. Claude says how much is left in percent or money, not in tokens."
             )
             .font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             .padding(.top, 2)
@@ -113,62 +244,5 @@ struct UsageCard: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Tokens used: \(name)")
         .accessibilityValue(today.map { "\($0) today, \(week ?? "") in the last 7 days" } ?? "Counting")
-    }
-}
-
-/// For the active profile, in the panel.
-struct PanelUsage: View {
-    @Bindable var vm: AppViewModel
-    let profile: Profile
-    let onSetup: () -> Void
-    @Environment(\.theme) private var theme
-
-    var body: some View {
-        let usage = vm.planUsage[profile.id]
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("Usage of \(profile.name)").font(.friendly(.body)).lineLimit(1)
-                Spacer(minLength: 0)
-                if let usage {
-                    Text("As of \(PlanUsage.time(usage.readAt))").font(.subheadline).foregroundStyle(.secondary)
-                        .fixedSize()
-                }
-            }
-            .accessibilityElement(children: .combine)
-            if let usage {
-                LimitMeters(usage: usage, spacing: 16)
-            } else {
-                missing(vm.missingLimits(for: profile))
-            }
-            HStack(spacing: 4) {
-                Text("Tokens used").foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-                Text(tokens).monospacedDigit()
-            }
-            .font(.subheadline)
-            .accessibilityElement(children: .combine)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(theme.page.color, in: .rect(cornerRadius: 10, style: .continuous))
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Usage of \(profile.name)")
-    }
-
-    private func missing(_ reason: MissingLimits) -> some View {
-        HStack(spacing: 8) {
-            Text(reason.text).font(.subheadline).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-            if let button = reason.button {
-                Button(button, action: onSetup).accessibilityLabel("\(button.dropLast()) the shared Claude setup")
-            }
-        }
-    }
-
-    private var tokens: String {
-        guard let usage = vm.tokenUsage[profile.id] else { return "Counting…" }
-        return
-            "\(TokenUsage.text(usage.today.total)) today, \(TokenUsage.text(usage.lastSevenDays.total)) in 7 days"
     }
 }

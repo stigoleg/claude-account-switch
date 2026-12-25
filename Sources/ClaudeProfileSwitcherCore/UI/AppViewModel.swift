@@ -125,6 +125,8 @@ public final class AppViewModel {
     /// Empty until the first count is done, which can take a few seconds.
     public private(set) var tokenUsage: [UUID: TokenUsage] = [:]
     private let tokenCounter = TokenCounter()
+    private var askedForLimits: [UUID: Date] = [:]
+    private var answeredLimits: Set<UUID> = []
 
     public func refreshFromDisk() {
         let health = manager.layoutHealth
@@ -144,6 +146,40 @@ public final class AppViewModel {
     /// Only while someone looks: there can be gigabytes of history the first time.
     func refreshUsage() async {
         refreshLimits()
+        async let asked: Void = askForLimits()
+        await countTokens()
+        await asked
+    }
+
+    /// Has Claude Code ask for the limits of every profile, also of those that
+    /// are not in use. It takes some seconds, so what was known stays meanwhile.
+    private func askForLimits() async {
+        let due = store.profiles.filter {
+            showsPins(of: $0) && status(for: $0).cli.state != .signedOut
+                && Date.now.timeIntervalSince(askedForLimits[$0.id] ?? .distantPast) > 5 * 60
+        }
+        for profile in due { askedForLimits[profile.id] = .now }
+        await withTaskGroup(of: (Profile, Data?).self) { group in
+            let runner = manager.claudeCodeRunner
+            for (index, profile) in due.enumerated() {
+                // Each is a whole Claude Code.
+                if index >= 3, let answer = await group.next() { take(answer) }
+                let folder = store.cliDirectory(profile)
+                group.addTask { (profile, try? await runner.usageReport(configDirectory: folder)) }
+            }
+            for await answer in group { take(answer) }
+        }
+    }
+
+    private func take(_ answer: (profile: Profile, report: Data?)) {
+        answeredLimits.insert(answer.profile.id)
+        // Signed out while Claude Code was asking.
+        guard let report = answer.report, status(for: answer.profile).cli.state != .signedOut else { return }
+        PlanUsage.save(report: report, cliDirectory: store.cliDirectory(answer.profile))
+        refreshLimits()
+    }
+
+    private func countTokens() async {
         let folders = store.profiles.map { ($0.id, store.cliDirectory($0)) }
         let counted = await tokenCounter.count(in: folders.map(\.1))
         let usage = folders.reduce(into: [:]) { $0[$1.0] = counted[$1.1] }
@@ -151,13 +187,9 @@ public final class AppViewModel {
     }
 
     func missingLimits(for profile: Profile) -> MissingLimits {
-        switch sharedConfigStatus(for: profile) {
-        case .notInstalled: return .needsSetup
-        case .outdated, .broken: return .needsUpdate
-        case .installed:
-            if !sharedConfig.usesSharedStatusLine(profileID: profile.id) { return .otherStatusLine }
-            return sharedConfig.jqURL() == nil ? .needsJQ : .waiting
-        }
+        if surfaces.cli == .notInstalled { return .notInstalled }
+        if status(for: profile).cli.state == .signedOut { return .signedOut }
+        return answeredLimits.contains(profile.id) ? .none : .asking
     }
 
     public init(environment: [String: String] = ProcessInfo.processInfo.environment) {
@@ -676,10 +708,16 @@ public final class AppViewModel {
         layoutHealth == .healthy && localState(for: profile) != .setupRequired
     }
 
-    /// Below the name in the panel. A missing sign-in matters more than usage,
-    /// which the active profile has below the list.
+    /// Below the name in the panel. A missing sign-in matters more than usage.
     func menuNote(for profile: Profile) -> String? {
-        signInNote(for: profile) ?? (isActive(profile) ? nil : planUsage[profile.id]?.summary())
+        signInNote(for: profile) ?? planUsage[profile.id]?.summary()
+    }
+
+    /// Around the profile's circle, the same everywhere.
+    func ring(for profile: Profile) -> Orb.Ring {
+        if isBusy(profile) { return .busy }
+        guard let rings = planUsage[profile.id]?.rings, !rings.isEmpty else { return .none }
+        return .usage(rings)
     }
 
     /// Whether a restart would go unnoticed.
