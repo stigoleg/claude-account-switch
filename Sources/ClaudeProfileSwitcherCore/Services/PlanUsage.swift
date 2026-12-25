@@ -82,9 +82,7 @@ public struct PlanUsage: Equatable, Sendable {
     /// limits that have been reset since. Each number comes from the newest
     /// place that knows about it.
     public static func read(cliDirectory: URL, now: Date = .now) -> PlanUsage? {
-        // One from the future is from before the clock was corrected.
-        let places = places(cliDirectory, now).filter { $0.usage.readAt < now.addingTimeInterval(300) }
-            .sorted { $0.usage.readAt > $1.usage.readAt }
+        let places = newestFirst(places(cliDirectory, now), now)
         var usage = PlanUsage(readAt: now)
         var knowsLimits = false
         var knowsSpend = false
@@ -110,41 +108,45 @@ public struct PlanUsage: Equatable, Sendable {
     static func save(report output: Data, cliDirectory: URL, now: Date = .now) {
         let answer = output.split(separator: UInt8(ascii: "\n")).lazy.compactMap { line -> Any? in
             let message = try? JSONSerialization.jsonObject(with: line) as? [String: Any]
-            let limits = (message?["usage_report"] as? [String: Any])?["rate_limits"]
-            return limits.flatMap { JSONSerialization.isValidJSONObject($0) ? $0 : nil }
+            let limits = (message?["usage_report"] as? [String: Any])?["rate_limits"] as? [String: Any]
+            // Both are null when the server didn't answer.
+            return limits.flatMap { $0["limits"] is [Any] || $0["extra_usage"] is [String: Any] ? $0 : nil }
         }.first
         let claude = claudeFile(cliDirectory)
-        let last = decode(ReportFile.self, cliDirectory.appendingPathComponent(reportFilename))
-        if let last {
-            if let claude, last.account != claude.account {
-                forget(cliDirectory: cliDirectory)
-            } else if answer == nil, last.answer != nil {
-                return
-            }
-        }
+        let reportFile = cliDirectory.appendingPathComponent(reportFilename)
+        let last = decode(ReportFile.self, reportFile)
         var file: [String: Any] = ["read_at": now.timeIntervalSince1970]
         file["account"] = claude?.account
         file["answer"] = answer
+        if let last {
+            if let claude, last.account != claude.account {
+                if statusLine(cliDirectory, claude, last) == nil { forget(cliDirectory: cliDirectory) }
+            } else if answer == nil, last.answer != nil, let data = try? Data(contentsOf: reportFile),
+                let kept = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            {
+                file = kept
+            }
+        }
         if let data = try? Data(contentsOf: cliDirectory.appendingPathComponent(filename)),
             let statusLine = decode(StatusLineFile.self, data),
             let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         {
             file["status_line"] = raw["rate_limits"]
             // When these were new, as far as that is known.
-            let repeats = last?.statusLine == statusLine.rateLimits ? last?.statusLineReadAt : nil
+            let repeats = last?.statusLine.flatMap {
+                statusLine.rateLimits.hasNothingNew(since: $0) ? last?.statusLineReadAt : nil
+            }
             file["status_line_read_at"] = min(statusLine.readAt, repeats ?? .infinity)
         }
-        // When the server doesn't answer, Claude Code repeats what it had.
+        // Claude Code doesn't ask the server every time, but repeats its copy.
         if let answer, let data = try? JSONSerialization.data(withJSONObject: answer),
-            let told = decode(Answer.self, data).map({ place($0, readAt: now, now).usage }), let copy = claude?.copy,
-            told == place(copy.utilization, readAt: now, now).usage,
-            // Unused limits are always the same.
-            told.spend != nil || told.fiveHour?.resetsAt != nil || told.sevenDay?.resetsAt != nil
+            let told = decode(Answer.self, data), let copy = claude?.copy,
+            place(told, readAt: now, now).usage == place(copy.utilization, readAt: now, now).usage
         {
             file["read_at"] = min(now.timeIntervalSince1970, copy.fetchedAtMs / 1000)
         }
         try? JSONSerialization.data(withJSONObject: file)
-            .write(to: cliDirectory.appendingPathComponent(reportFilename), options: .atomic)
+            .write(to: reportFile, options: .atomic)
     }
 
     static func forget(cliDirectory: URL) {
@@ -192,26 +194,38 @@ public struct PlanUsage: Equatable, Sendable {
             places.append(place(copy.utilization, readAt: Date(timeIntervalSince1970: copy.fetchedAtMs / 1000), now))
         }
         let report = decode(ReportFile.self, folder.appendingPathComponent(reportFilename))
-        // Someone else signed in since. The status line doesn't say who it is for.
-        if let report, let claude, report.account != claude.account { return places }
-        if let answer = report?.answer {
-            places.append(place(answer, readAt: Date(timeIntervalSince1970: report?.readAt ?? 0), now))
+        if let report, let answer = report.answer, claude == nil || report.account == claude?.account {
+            places.append(place(answer, readAt: Date(timeIntervalSince1970: report.readAt), now))
         }
-        guard var statusLine = decode(StatusLineFile.self, folder.appendingPathComponent(filename)) else {
-            return places
-        }
+        guard var statusLine = statusLine(folder, claude, report) else { return places }
+        let told = newestFirst(places, now).map(\.usage)
         // It repeats old numbers with a new time while a session is idle.
         if let before = report?.statusLine, let readAt = report?.statusLineReadAt {
             var old = StatusLineFile(readAt: min(readAt, statusLine.readAt), rateLimits: .init())
-            for limit in [\StatusLineFile.Limits.fiveHour, \.sevenDay, \.spendLimit]
+            for limit in StatusLineFile.Limits.all
             where statusLine.rateLimits[keyPath: limit] == before[keyPath: limit] {
                 old.rateLimits[keyPath: limit] = before[keyPath: limit]
                 statusLine.rateLimits[keyPath: limit] = nil
             }
-            places.append(place(old, now))
+            places.append(place(old, now, told: told))
         }
-        places.append(place(statusLine, now))
+        places.append(place(statusLine, now, told: told))
         return places
+    }
+
+    /// One from the future is from before the clock was corrected.
+    private static func newestFirst(_ places: [Place], _ now: Date) -> [Place] {
+        places.filter { $0.usage.readAt < now.addingTimeInterval(300) }.sorted { $0.usage.readAt > $1.usage.readAt }
+    }
+
+    /// Nil when it can be about someone who was signed in before. It doesn't say
+    /// who it is for, but only a company's gateway has such a spend limit.
+    private static func statusLine(_ folder: URL, _ claude: ClaudeFile?, _ last: ReportFile?) -> StatusLineFile? {
+        guard let file = decode(StatusLineFile.self, folder.appendingPathComponent(filename)) else { return nil }
+        guard let last, let claude, last.account != claude.account else { return file }
+        let limits = file.rateLimits
+        let isOfGateway = limits.spendLimit != nil && limits.fiveHour == nil && limits.sevenDay == nil
+        return claude.account == nil && isOfGateway ? file : nil
     }
 
     private struct StatusLineFile: Decodable {
@@ -219,7 +233,15 @@ public struct PlanUsage: Equatable, Sendable {
             let usedPercentage, resetsAt, usedUsd, limitUsd: Double?
             let period: String?
         }
-        struct Limits: Decodable, Equatable { var fiveHour, sevenDay, spendLimit: Window? }
+        struct Limits: Decodable, Equatable {
+            var fiveHour, sevenDay, spendLimit: Window?
+
+            static var all: [WritableKeyPath<Self, Window?>] { [\.fiveHour, \.sevenDay, \.spendLimit] }
+            /// One that was reset is left out, which is nothing new either.
+            func hasNothingNew(since old: Self) -> Bool {
+                Self.all.allSatisfy { self[keyPath: $0] == nil || self[keyPath: $0] == old[keyPath: $0] }
+            }
+        }
         var readAt: Double
         var rateLimits: Limits
     }
@@ -287,15 +309,25 @@ public struct PlanUsage: Equatable, Sendable {
         decode(ClaudeFile.self, folder.appendingPathComponent(".claude.json"))
     }
 
-    private static func place(_ file: StatusLineFile, _ now: Date) -> Place {
+    /// `told` is what Claude Code answered, the newest first.
+    private static func place(_ file: StatusLineFile, _ now: Date, told: [PlanUsage]) -> Place {
         let readAt = Date(timeIntervalSince1970: file.readAt)
-        func limit(_ window: StatusLineFile.Window?, _ hours: Double) -> Limit? {
-            current(
+        func limit(_ window: StatusLineFile.Window?, _ hours: Double, _ told: Limit?) -> Limit? {
+            let limit = current(
                 used: window?.usedPercentage, resetsAt: window?.resetsAt.map(Date.init(timeIntervalSince1970:)),
                 hours: hours, readAt, now)
+            // Until it is reset it only goes up, so a session that was idle has
+            // an old one when it is lower. Less than one is only rounding.
+            if let limit, let told, let resets = limit.resetsAt, let toldResets = told.resetsAt,
+                abs(resets.timeIntervalSince(toldResets)) < 60, limit.usedPercentage + 1 <= told.usedPercentage
+            {
+                return nil
+            }
+            return limit
         }
         var usage = PlanUsage(
-            fiveHour: limit(file.rateLimits.fiveHour, 5), sevenDay: limit(file.rateLimits.sevenDay, 7 * 24),
+            fiveHour: limit(file.rateLimits.fiveHour, 5, told.lazy.compactMap(\.fiveHour).first),
+            sevenDay: limit(file.rateLimits.sevenDay, 7 * 24, told.lazy.compactMap(\.sevenDay).first),
             readAt: readAt)
         // Of a company's own gateway.
         if let spend = file.rateLimits.spendLimit, let used = spend.usedPercentage, used >= 0,
