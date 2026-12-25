@@ -135,6 +135,8 @@ public final class AppViewModel {
     private var asked: [UUID: Asked] = [:]
     /// Claude Code runs in the profiles' folders until this is done.
     private var asking: Task<Void, Never>?
+    /// While something else can't start because of that.
+    private(set) var isWaitingForClaudeCode = false
     private var lastLookedAtUsage = Date.distantPast
 
     public func refreshFromDisk() {
@@ -164,7 +166,8 @@ public final class AppViewModel {
     /// Has Claude Code ask for the limits of every profile, also of those that
     /// are not in use. It takes some seconds, so what was known stays meanwhile.
     private func askForLimits() async {
-        if let asking { return await asking.value }
+        // Someone else can be due by the time that it is done.
+        while let asking { await asking.value }
         let due = store.profiles.filter(isDueForLimits)
         guard !due.isEmpty else { return }
         let task = Task {
@@ -227,6 +230,21 @@ public final class AppViewModel {
         asked[profile.id] = nil
         PlanUsage.forget(cliDirectory: store.cliDirectory(profile))
         refreshLimits()
+    }
+
+    /// Until it has answered, which can take half a minute without a network.
+    private func waitForClaudeCode() async throws {
+        defer { isWaitingForClaudeCode = false }
+        let start = Date.now
+        while asking != nil {
+            try await Task.sleep(for: .milliseconds(50))
+            isWaitingForClaudeCode = Date.now.timeIntervalSince(start) > 0.5
+        }
+    }
+
+    /// Whoever looks should not have to wait for the next time.
+    private func askIfSomeoneLooks() {
+        if Date.now.timeIntervalSince(lastLookedAtUsage) < 60 { Task { await askForLimits() } }
     }
 
     /// Claude Code would make a folder anew that is moved away under it.
@@ -340,6 +358,11 @@ public final class AppViewModel {
         refreshShellIntegrationState()
         Task { [weak self] in
             await self?.surfaces.refresh()
+            // Those had no Claude Code to ask yet.
+            if let failed = self?.asked.filter({ $0.value.outcome == .failed }).keys, !failed.isEmpty {
+                for id in failed { self?.asked[id] = nil }
+                self?.askIfSomeoneLooks()
+            }
             // A claude found only through the user's shell must reach the dispatcher too.
             if let error = self?.shellIntegration.updateManifestIfClaudeMoved() { self?.reportError(error) }
         }
@@ -428,8 +451,7 @@ public final class AppViewModel {
     private func askAfterSignIn(_ id: UUID, before: SurfaceStatus.State?) {
         guard loginStatuses[id]?.cli.state == .signedIn, before != .signedIn else { return }
         if before == .signedOut { asked[id] = nil }
-        // Whoever looks should not have to wait for the next time.
-        if Date.now.timeIntervalSince(lastLookedAtUsage) < 60 { Task { await askForLimits() } }
+        askIfSomeoneLooks()
     }
 
     public func refreshShellIntegrationState() {
@@ -456,12 +478,10 @@ public final class AppViewModel {
     }
 
     public func keepPendingRemoteProfile(_ profile: Profile) {
-        do {
+        whenClaudeCodeIsDone { [self] in
             _ = try manager.keepOnThisMac(profile)
             sync.resolvePendingRemoteDeletion(for: profile.id)
             refreshLoginStatuses()
-        } catch {
-            reportError(error.localizedDescription)
         }
     }
 
@@ -882,8 +902,8 @@ public final class AppViewModel {
         isSwitching = true
         return Task { [weak self] in
             defer { self?.isSwitching = false }
-            if waitsForClaudeCode { await self?.asking?.value }
             do {
+                if waitsForClaudeCode { try await self?.waitForClaudeCode() }
                 try await op()
             } catch is CancellationError {
                 // User cancelled — not an error.
@@ -977,7 +997,10 @@ public final class AppViewModel {
             defer { refresher.cancel() }
 
             do {
-                if method != .desktop { await self.asking?.value }
+                if method != .desktop {
+                    self.signInPhase = .launchingCLI
+                    try await self.waitForClaudeCode()
+                }
                 try await self.manager.signIn(profile, method: method) { phase in
                     self.signInPhase = phase
                 }
@@ -1054,7 +1077,7 @@ public final class AppViewModel {
         categories: Set<CopyCategory>, mode: CopyMode
     ) async throws -> CopyPlan {
         // It changes a file that is compared.
-        await asking?.value
+        try await waitForClaudeCode()
         return try await manager.copyConfigPlan(from: source, to: target, categories: categories, mode: mode)
     }
 
@@ -1068,7 +1091,7 @@ public final class AppViewModel {
             isSwitching = false
             refreshLoginStatuses()
         }
-        await asking?.value
+        try await waitForClaudeCode()
         return try await manager.performConfigCopy(plan, resolutions: resolutions, from: source, to: target)
     }
 

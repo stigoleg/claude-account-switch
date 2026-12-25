@@ -80,7 +80,9 @@ final class PlanUsageTests: XCTestCase {
             try spend(#"{"is_enabled":false,"monthly_limit":5000,"used_credits":10,"user_disabled":true}"#))
         let forints = try spend(
             #"{"is_enabled":true,"monthly_limit":500000,"used_credits":0,"currency":"HUF","decimal_places":2}"#)
-        XCTAssertEqual(forints?.limit, 5000, "macOS says that forints have no smaller unit")
+        XCTAssertEqual(forints?.limit, 5000)
+        let untold = try spend(#"{"is_enabled":true,"monthly_limit":500000,"used_credits":0,"currency":"HUF"}"#)
+        XCTAssertEqual(untold?.limit, 5000, "macOS says that forints have no smaller unit")
         XCTAssertNil(try spend(#"{"is_enabled":false,"monthly_limit":null,"used_credits":null}"#))
         XCTAssertNil(try spend("null"))
         XCTAssertNil(try spend(#"{"is_enabled":true,"monthly_limit":5000,"used_credits":1}"#, account: "b"))
@@ -212,6 +214,31 @@ final class PlanUsageTests: XCTestCase {
         try signIn("a third")
         XCTAssertNil(PlanUsage.read(cliDirectory: folder, now: now))
 
+        // Signed out in a terminal, and then in with an API key or through a gateway.
+        try signIn("max")
+        try statusLine(90, at: now, in: folder)
+        PlanUsage.save(report: report("[\(session(91))]"), cliDirectory: folder, now: now)
+        try write(#"{"numStartups":3}"#, ".claude.json", folder)
+        XCTAssertNil(PlanUsage.read(cliDirectory: folder, now: now))
+        PlanUsage.save(report: Data(), cliDirectory: folder, now: now)
+        XCTAssertNil(PlanUsage.read(cliDirectory: folder, now: now))
+        // Half a file says nothing about who it is.
+        try signIn("max")
+        PlanUsage.save(report: report("[\(session(91))]"), cliDirectory: folder, now: now)
+        try write(#"{"numSta"#, ".claude.json", folder)
+        XCTAssertEqual(PlanUsage.read(cliDirectory: folder, now: now)?.fiveHour?.usedPercentage, 91)
+
+        // The same person, with a plan of their own and a seat at work.
+        func signIn(to organization: String) throws {
+            try write(
+                #"{"oauthAccount":{"accountUuid":"a","organizationUuid":"\#(organization)"}}"#, ".claude.json", folder)
+        }
+        try signIn(to: "own")
+        PlanUsage.save(report: report("[\(session(91))]"), cliDirectory: folder, now: now)
+        XCTAssertNotNil(PlanUsage.read(cliDirectory: folder, now: now))
+        try signIn(to: "work")
+        XCTAssertNil(PlanUsage.read(cliDirectory: folder, now: now))
+
         // Claude Code's file can look different one day.
         try write(#"{"oauthAccount":{"accountUuid":"b"},"cachedUsageUtilization":[1]}"#, ".claude.json", folder)
         PlanUsage.save(report: report("[\(session(7))]"), cliDirectory: folder, now: now)
@@ -243,9 +270,51 @@ final class PlanUsageTests: XCTestCase {
         PlanUsage.save(
             report: report("[\(session(40))]", ",\"extra_usage\":\(credits)"), cliDirectory: folder, now: now)
         XCTAssertEqual(PlanUsage.read(cliDirectory: folder, now: now)?.readAt, before)
+        // The status line can have newer ones.
+        try statusLine(85, at: now.addingTimeInterval(-60), in: folder)
+        PlanUsage.save(
+            report: report("[\(session(40, resets: "2026-12-15T15:00:00Z"))]"), cliDirectory: folder,
+            now: now.addingTimeInterval(-600))
+        try write(
+            enterprise("null", limits: "[\(session(40, resets: "2026-12-15T15:00:00Z"))]", at: before), ".claude.json",
+            folder)
+        PlanUsage.save(
+            report: report("[\(session(40, resets: "2026-12-15T15:00:00Z"))]"), cliDirectory: folder, now: now)
+        let usage = try XCTUnwrap(PlanUsage.read(cliDirectory: folder, now: now))
+        XCTAssertEqual(usage.fiveHour?.usedPercentage, 85)
+        XCTAssertEqual(usage.readAt, now.addingTimeInterval(-60))
+
+        // Unused limits always look the same, so that says nothing.
+        try write(
+            enterprise("null", limits: "[\(session(0))]", at: now.addingTimeInterval(-8 * 86_400)), ".claude.json",
+            folder)
+        PlanUsage.save(report: report("[\(session(0))]"), cliDirectory: folder, now: now)
+        XCTAssertEqual(PlanUsage.read(cliDirectory: folder, now: now)?.fiveHour?.leftText, "100% left")
         // From before the clock was corrected.
         try statusLine(70, at: now.addingTimeInterval(86_400), in: folder)
-        XCTAssertEqual(PlanUsage.read(cliDirectory: folder, now: now)?.fiveHour?.usedPercentage, 40)
+        XCTAssertEqual(PlanUsage.read(cliDirectory: folder, now: now)?.fiveHour?.usedPercentage, 0)
+    }
+
+    /// Claude Code leaves out a limit that was reset, and draws the status line
+    /// again with what an idle session still has.
+    func testRepeatedWeeklyLimitIsNotNewWhenTheOtherOneIsGone() throws {
+        let (folder, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let week = now.timeIntervalSince1970 + 300_000
+        func draw(_ fiveHour: String, at date: Date) throws {
+            try write(
+                #"{"read_at":\#(date.timeIntervalSince1970),"rate_limits":{\#(fiveHour)"seven_day":{"used_percentage":41,"#
+                    + #""resets_at":\#(week)}}}"#, PlanUsage.filename, folder)
+        }
+        try draw(
+            #""five_hour":{"used_percentage":20,"resets_at":\#(now.timeIntervalSince1970 - 30)},"#,
+            at: now.addingTimeInterval(-9000))
+        let resets = Date(timeIntervalSince1970: week).formatted(.iso8601)
+        PlanUsage.save(
+            report: report(#"[{"kind":"weekly_all","percent":70,"resets_at":"\#(resets)"}]"#), cliDirectory: folder,
+            now: now.addingTimeInterval(-120))
+        try draw("", at: now)
+        XCTAssertEqual(PlanUsage.read(cliDirectory: folder, now: now)?.sevenDay?.usedPercentage, 70)
     }
 
     func testCompanyGatewayWithASpendLimit() throws {

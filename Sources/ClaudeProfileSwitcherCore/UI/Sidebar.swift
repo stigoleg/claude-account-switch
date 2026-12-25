@@ -18,6 +18,9 @@ struct Sidebar: View {
             }
             .scrollBounceBehavior(.basedOnSize)
 
+            if vm.isWaitingForClaudeCode {
+                ProgressLabel("Waiting for Claude Code…").padding(.horizontal, 20).padding(.bottom, 6)
+            }
             Group {
                 Button {
                     vm.sheet = .newProfile
