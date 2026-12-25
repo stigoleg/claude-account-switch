@@ -546,10 +546,12 @@ final class SignInStatusTests: XCTestCase {
         vm.delete(profiles[1])
         XCTAssertTrue(vm.isSwitching)
         XCTAssertEqual(vm.store.profiles.count, 5, "Claude Code would make its folder anew")
+        await eventually("the window says why nothing happens") { vm.isWaitingForClaudeCode }
         for one in asking { one.release() }
         await looking.value
         await eventually("deleted") { !vm.isSwitching }
         XCTAssertNil(vm.lastError)
+        XCTAssertFalse(vm.isWaitingForClaudeCode)
         XCTAssertEqual(vm.store.profiles.map(\.name), [profiles[0].name, "C", "D", "E"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: asking[1].folder.path))
         XCTAssertEqual(asking.map(\.wasAsked), [true, false, true, false, false], "the others don't start any more")
@@ -560,6 +562,39 @@ final class SignInStatusTests: XCTestCase {
         vm.sheet = nil
         await vm.refreshUsage()
         XCTAssertEqual(vm.store.profiles.map { vm.planUsage[$0.id]?.fiveHour?.usedPercentage }, [0, 2, 3, 4])
+    }
+
+    func testSignInWaitsForClaudeCodeAndCanBeCancelled() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, first) = try await makeViewModel(in: tmp)
+        try vm.createProfile(named: "Work", colorHex: "#654321")
+        let work = try XCTUnwrap(vm.store.profiles.last)
+        vm.sheet = nil
+        let (one, other) = (
+            Asking(folder: vm.store.cliDirectory(first)), Asking(folder: vm.store.cliDirectory(work))
+        )
+        try one.hold()
+        try one.signIn()
+        try one.answer(1)
+        try other.answer(2)
+        vm.refreshLoginStatuses()
+        let looking = Task { await vm.refreshUsage() }
+        await eventually("asked") { one.wasAsked }
+        vm.signIn(work, method: .cli)
+        await eventually("says that it is under way") { vm.signInStatusText != nil }
+        vm.cancelSignIn()
+        await eventually("cancelled, though Claude Code is still asking") { !vm.isSwitching }
+        XCTAssertFalse(vm.isWaitingForTerminalSignIn(work))
+        XCTAssertNil(vm.signInFailure)
+
+        // Signed in elsewhere while another is asked: its turn comes right after.
+        await eventually("signed out") { vm.status(for: work).cli.state == .signedOut }
+        try other.signIn()
+        vm.refreshLoginStatuses()
+        one.release()
+        await looking.value
+        await eventually("asked too") { vm.planUsage[work.id]?.fiveHour?.usedPercentage == 2 }
     }
 
     func testLimitsFollowTheAccount() async throws {
@@ -585,9 +620,12 @@ final class SignInStatusTests: XCTestCase {
         // Another one signs in before the answer is there.
         try asking.account("b")
         asking.forgetQuestion()
+        // Holds back the next question, to see what became of this one.
+        vm.sheet = .copyConfig(profile)
         asking.release()
         await vm.refreshUsage()
         XCTAssertNil(vm.planUsage[profile.id], "it is about the first account")
+        vm.sheet = nil
         try asking.answer(12)
         await vm.refreshUsage()
         XCTAssertTrue(asking.wasAsked, "does not wait five minutes")
