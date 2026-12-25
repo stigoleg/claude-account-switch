@@ -140,10 +140,13 @@ public struct PlanUsage: Equatable, Sendable {
         }
         // Claude Code doesn't ask the server every time, but repeats its copy.
         if let answer, let data = try? JSONSerialization.data(withJSONObject: answer),
-            let told = decode(Answer.self, data), let copy = claude?.copy,
-            place(told, readAt: now, now).usage == place(copy.utilization, readAt: now, now).usage
+            let told = decode(Answer.self, data), let copy = claude?.copy
         {
-            file["read_at"] = min(now.timeIntervalSince1970, copy.fetchedAtMs / 1000)
+            // Compared as they were then, because one that was reset since is left out.
+            let then = Date(timeIntervalSince1970: copy.fetchedAtMs / 1000)
+            if place(told, readAt: then, then).usage == place(copy.utilization, readAt: then, then).usage {
+                file["read_at"] = min(now, then).timeIntervalSince1970
+            }
         }
         try? JSONSerialization.data(withJSONObject: file)
             .write(to: reportFile, options: .atomic)

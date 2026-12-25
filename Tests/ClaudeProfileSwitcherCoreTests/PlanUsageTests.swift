@@ -258,6 +258,15 @@ final class PlanUsageTests: XCTestCase {
             cliDirectory: folder, now: now)
         XCTAssertNil(
             PlanUsage.read(cliDirectory: folder, now: now), "there are none now, which is not the same as unknown")
+
+        // One that has been reset since is not the same as none either.
+        try write(
+            enterprise(
+                "null", limits: "[\(session(90, resets: "2026-12-15T12:30:00Z"))]", at: now.addingTimeInterval(-900)),
+            ".claude.json", folder)
+        try statusLine(30, at: now.addingTimeInterval(-300), in: folder)
+        PlanUsage.save(report: report("[]"), cliDirectory: folder, now: now)
+        XCTAssertNil(PlanUsage.read(cliDirectory: folder, now: now))
     }
 
     func testOldAnswerIsNotCalledNew() throws {
