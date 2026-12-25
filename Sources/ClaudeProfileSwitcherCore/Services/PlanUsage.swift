@@ -9,7 +9,8 @@ public struct PlanUsage: Equatable, Sendable {
     /// A part of the plan that starts over after a while.
     public struct Limit: Equatable, Sendable {
         public let usedPercentage: Double
-        public let resetsAt: Date
+        /// Not always told, such as before the first use.
+        public let resetsAt: Date?
 
         public var usedText: String { "\(Int(usedPercentage.rounded()))% used" }
         /// Together with what is used it is always 100.
@@ -39,6 +40,8 @@ public struct PlanUsage: Equatable, Sendable {
         public let period: Period?
         /// Not known for a calendar month.
         public let resetsAt: Date?
+        /// Can't pay for anything now, whatever is left.
+        public var isPaused = false
 
         public var usedText: String {
             if let used { return "\(money(used)) used" }
@@ -77,32 +80,64 @@ public struct PlanUsage: Equatable, Sendable {
 
     /// Nil when there is nothing that still applies: no files, damaged ones, or
     /// limits that have been reset since. Each number comes from the newest
-    /// place that has it.
+    /// place that knows about it.
     public static func read(cliDirectory: URL, now: Date = .now) -> PlanUsage? {
-        let found = [statusLine(cliDirectory, now), report(cliDirectory, now), claudeCopy(cliDirectory, now)]
-            .compactMap { $0 }.filter { !$0.isEmpty }.sorted { $0.readAt > $1.readAt }
-        guard var usage = found.first else { return nil }
-        for older in found.dropFirst() {
+        // One from the future is from before the clock was corrected.
+        let places = places(cliDirectory, now).filter { $0.usage.readAt < now.addingTimeInterval(300) }
+            .sorted { $0.usage.readAt > $1.usage.readAt }
+        var usage = PlanUsage(readAt: now)
+        var knowsLimits = false
+        var knowsSpend = false
+        for place in places {
             let newer = usage
-            usage.fiveHour = usage.fiveHour ?? older.fiveHour
-            usage.sevenDay = usage.sevenDay ?? older.sevenDay
-            usage.spend = usage.spend ?? older.spend
-            if usage != newer { usage.readAt = older.readAt }
+            if !knowsLimits {
+                usage.fiveHour = usage.fiveHour ?? place.usage.fiveHour
+                usage.sevenDay = usage.sevenDay ?? place.usage.sevenDay
+            }
+            if !knowsSpend { usage.spend = usage.spend ?? place.usage.spend }
+            if usage != newer { usage.readAt = place.usage.readAt }
+            knowsLimits = knowsLimits || place.knowsLimits
+            knowsSpend = knowsSpend || place.knowsSpend
         }
-        return usage
+        return usage.isEmpty ? nil : usage
     }
 
-    /// `output` is what Claude Code printed for `/usage`.
+    /// Whose limits they are. Nil without a Claude account, as with an API key.
+    static func account(cliDirectory: URL) -> String? { claudeFile(cliDirectory)?.oauthAccount?.value?.accountUuid }
+
+    /// `output` is what Claude Code printed for `/usage`. Without a report in it,
+    /// what the same account had stays.
     static func save(report output: Data, cliDirectory: URL, now: Date = .now) {
-        for line in output.split(separator: UInt8(ascii: "\n")) {
-            guard let message = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                let report = message["usage_report"] as? [String: Any], let limits = report["rate_limits"],
-                JSONSerialization.isValidJSONObject(limits),
-                let file = try? JSONSerialization.data(
-                    withJSONObject: ["read_at": now.timeIntervalSince1970, "answer": limits])
-            else { continue }
-            try? file.write(to: cliDirectory.appendingPathComponent(reportFilename), options: .atomic)
+        let answer = output.split(separator: UInt8(ascii: "\n")).lazy.compactMap { line -> Any? in
+            let message = try? JSONSerialization.jsonObject(with: line) as? [String: Any]
+            let limits = (message?["usage_report"] as? [String: Any])?["rate_limits"]
+            return limits.flatMap { JSONSerialization.isValidJSONObject($0) ? $0 : nil }
+        }.first
+        let claude = claudeFile(cliDirectory)
+        let account = claude?.oauthAccount?.value?.accountUuid
+        if let last = decode(ReportFile.self, cliDirectory.appendingPathComponent(reportFilename)) {
+            if let account, last.account != account {
+                forget(cliDirectory: cliDirectory)
+            } else if answer == nil, last.answer != nil {
+                return
+            }
         }
+        var file: [String: Any] = ["read_at": now.timeIntervalSince1970]
+        file["account"] = account
+        file["answer"] = answer
+        let statusLine = try? Data(contentsOf: cliDirectory.appendingPathComponent(filename))
+        file["status_line"] = statusLine.flatMap {
+            (try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?["rate_limits"]
+        }
+        // When the server doesn't answer, Claude Code repeats what it had.
+        if let answer, let data = try? JSONSerialization.data(withJSONObject: answer),
+            let told = decode(Answer.self, data), let copy = claude?.cachedUsageUtilization?.value,
+            place(told, readAt: now, now).usage == place(copy.utilization, readAt: now, now).usage
+        {
+            file["read_at"] = min(now.timeIntervalSince1970, copy.fetchedAtMs / 1000)
+        }
+        try? JSONSerialization.data(withJSONObject: file)
+            .write(to: cliDirectory.appendingPathComponent(reportFilename), options: .atomic)
     }
 
     static func forget(cliDirectory: URL) {
@@ -136,25 +171,103 @@ public struct PlanUsage: Equatable, Sendable {
 
     // MARK: - The three places
 
-    private static func statusLine(_ folder: URL, _ now: Date) -> PlanUsage? {
-        struct File: Decodable {
-            struct Window: Decodable {
-                let usedPercentage, resetsAt, usedUsd, limitUsd: Double?
-                let period: String?
-            }
-            struct Limits: Decodable { let fiveHour, sevenDay, spendLimit: Window? }
-            let readAt: Double
-            let rateLimits: Limits
+    private struct Place {
+        var usage: PlanUsage
+        /// Then what it leaves out is not there, rather than not told.
+        var knowsLimits = false
+        var knowsSpend = false
+    }
+
+    private static func places(_ folder: URL, _ now: Date) -> [Place] {
+        let claude = claudeFile(folder)
+        let account = claude?.oauthAccount?.value?.accountUuid
+        var places: [Place] = []
+        if let copy = claude?.cachedUsageUtilization?.value, copy.accountUuid == account {
+            places.append(place(copy.utilization, readAt: Date(timeIntervalSince1970: copy.fetchedAtMs / 1000), now))
         }
-        guard let file = decode(File.self, folder.appendingPathComponent(filename)) else { return nil }
-        func limit(_ window: File.Window?) -> Limit? {
-            window.flatMap {
-                current(used: $0.usedPercentage, resetsAt: $0.resetsAt.map(Date.init(timeIntervalSince1970:)), now)
+        let report = decode(ReportFile.self, folder.appendingPathComponent(reportFilename))
+        // Someone else signed in since. The status line doesn't say who it is for.
+        if let report, let account, report.account != account { return places }
+        var statusLine = decode(StatusLineFile.self, folder.appendingPathComponent(filename))
+        if let report, let answer = report.answer {
+            places.append(place(answer, readAt: Date(timeIntervalSince1970: report.readAt), now))
+            // It repeats old numbers with a new time while a session is idle.
+            if let same = statusLine, same.rateLimits == report.statusLine {
+                statusLine?.readAt = min(same.readAt, report.readAt - 1)
             }
+        }
+        if let statusLine { places.append(place(statusLine, now)) }
+        return places
+    }
+
+    private struct StatusLineFile: Decodable {
+        struct Window: Decodable, Equatable {
+            let usedPercentage, resetsAt, usedUsd, limitUsd: Double?
+            let period: String?
+        }
+        struct Limits: Decodable, Equatable { let fiveHour, sevenDay, spendLimit: Window? }
+        var readAt: Double
+        let rateLimits: Limits
+    }
+
+    private struct ReportFile: Decodable {
+        let readAt: Double
+        let account: String?
+        /// Nil when Claude Code has none to give for this account.
+        let answer: Answer?
+        /// What the status line had saved by then.
+        let statusLine: StatusLineFile.Limits?
+    }
+
+    /// Not documented, so any part may be gone or different one day.
+    private struct ClaudeFile: Decodable {
+        struct Account: Decodable { let accountUuid: String }
+        struct Copy: Decodable {
+            let fetchedAtMs: Double
+            let accountUuid: String
+            let utilization: Answer
+        }
+        struct Maybe<Part: Decodable>: Decodable {
+            let value: Part?
+            init(from decoder: Decoder) { value = try? Part(from: decoder) }
+        }
+        let oauthAccount: Maybe<Account>?
+        let cachedUsageUtilization: Maybe<Copy>?
+    }
+
+    /// What the server tells Claude Code, the same in the report and the copy.
+    private struct Answer: Decodable {
+        struct Row: Decodable {
+            let kind: String?
+            let percent: Double?
+            let resetsAt: String?
+        }
+        struct Credits: Decodable {
+            let isEnabled, userDisabled: Bool?
+            /// In cents, or the smallest unit that the currency has.
+            let monthlyLimit, usedCredits: Double?
+            let decimalPlaces: Int?
+            let utilization: Double?
+            let currency: String?
+        }
+        let limits: [Row]?
+        let extraUsage: Credits?
+    }
+
+    private static func claudeFile(_ folder: URL) -> ClaudeFile? {
+        decode(ClaudeFile.self, folder.appendingPathComponent(".claude.json"))
+    }
+
+    private static func place(_ file: StatusLineFile, _ now: Date) -> Place {
+        let readAt = Date(timeIntervalSince1970: file.readAt)
+        func limit(_ window: StatusLineFile.Window?, _ hours: Double) -> Limit? {
+            current(
+                used: window?.usedPercentage, resetsAt: window?.resetsAt.map(Date.init(timeIntervalSince1970:)),
+                hours: hours, readAt, now)
         }
         var usage = PlanUsage(
-            fiveHour: limit(file.rateLimits.fiveHour), sevenDay: limit(file.rateLimits.sevenDay),
-            readAt: Date(timeIntervalSince1970: file.readAt))
+            fiveHour: limit(file.rateLimits.fiveHour, 5), sevenDay: limit(file.rateLimits.sevenDay, 7 * 24),
+            readAt: readAt)
         // Of a company's own gateway.
         if let spend = file.rateLimits.spendLimit, let used = spend.usedPercentage, used >= 0,
             let resets = spend.resetsAt, resets > now.timeIntervalSince1970
@@ -163,88 +276,48 @@ public struct PlanUsage: Equatable, Sendable {
                 used: spend.usedUsd, limit: spend.limitUsd, currency: "USD", usedPercentage: used,
                 period: spend.period.flatMap(Spend.Period.init), resetsAt: Date(timeIntervalSince1970: resets))
         }
-        return usage
+        return Place(usage: usage)
     }
 
-    private static func report(_ folder: URL, _ now: Date) -> PlanUsage? {
-        struct File: Decodable {
-            let readAt: Double
-            let answer: Answer
-        }
-        guard let file = decode(File.self, folder.appendingPathComponent(reportFilename)) else { return nil }
-        return usage(file.answer, readAt: Date(timeIntervalSince1970: file.readAt), now)
-    }
-
-    /// Not documented, so it may be gone one day. The other two are.
-    private static func claudeCopy(_ folder: URL, _ now: Date) -> PlanUsage? {
-        struct File: Decodable {
-            struct Account: Decodable { let accountUuid: String }
-            struct Copy: Decodable {
-                let fetchedAtMs: Double
-                let accountUuid: String
-                let utilization: Answer
-            }
-            let oauthAccount: Account
-            let cachedUsageUtilization: Copy
-        }
-        guard let file = decode(File.self, folder.appendingPathComponent(".claude.json")),
-            // Someone else may have signed in since.
-            file.oauthAccount.accountUuid == file.cachedUsageUtilization.accountUuid
-        else { return nil }
-        let copy = file.cachedUsageUtilization
-        return usage(copy.utilization, readAt: Date(timeIntervalSince1970: copy.fetchedAtMs / 1000), now)
-    }
-
-    /// What the server tells Claude Code, the same in the last two places.
-    private struct Answer: Decodable {
-        struct Row: Decodable {
-            let kind: String?
-            let percent: Double?
-            let resetsAt: String?
-        }
-        struct Credits: Decodable {
-            let isEnabled: Bool?
-            /// In cents, or the smallest unit that the currency has.
-            let monthlyLimit, usedCredits: Double?
-            let utilization: Double?
-            let currency: String?
-        }
-        let limits: [Row]?
-        let extraUsage: Credits?
-    }
-
-    private static func usage(_ answer: Answer, readAt: Date, _ now: Date) -> PlanUsage {
-        func limit(_ kind: String) -> Limit? {
+    private static func place(_ answer: Answer, readAt: Date, _ now: Date) -> Place {
+        func limit(_ kind: String, _ hours: Double) -> Limit? {
             answer.limits?.first { $0.kind == kind }.flatMap {
-                current(used: $0.percent, resetsAt: $0.resetsAt.flatMap(date), now)
+                current(used: $0.percent, resetsAt: $0.resetsAt.flatMap(date), hours: hours, readAt, now)
             }
         }
-        var usage = PlanUsage(fiveHour: limit("session"), sevenDay: limit("weekly_all"), readAt: readAt)
+        var usage = PlanUsage(
+            fiveHour: limit("session", 5), sevenDay: limit("weekly_all", 7 * 24), readAt: readAt)
         var months = Calendar(identifier: .gregorian)
         months.timeZone = .gmt
         if let credits = answer.extraUsage,
             // Not there until something is spent.
             let used = credits.usedCredits ?? credits.monthlyLimit.map({ _ in 0 }), used >= 0,
-            // Turned off is also what they are when all is used.
-            credits.isEnabled == true || (credits.utilization ?? 0) >= 100,
             months.isDate(readAt, equalTo: now, toGranularity: .month)
         {
-            let currency = credits.currency ?? "USD"
-            let style = NumberFormatter()
-            style.numberStyle = .currency
-            style.currencyCode = currency
-            let unit = pow(10, Double(style.maximumFractionDigits))
-            usage.spend = Spend(
-                used: used / unit, limit: credits.monthlyLimit.map { $0 / unit }, currency: currency,
-                usedPercentage: credits.monthlyLimit.map { $0 > 0 ? used / $0 * 100 : 100 }, period: .monthly,
-                resetsAt: nil)
+            let isOn = credits.isEnabled == true
+            let isUsedUp = (credits.utilization ?? 0) >= 100
+            // All that such an account has, so say it also when it can't pay now.
+            let paysByUse = answer.limits?.contains { ["session", "weekly_all"].contains($0.kind) } == false
+            if isOn || isUsedUp || paysByUse && credits.userDisabled != true && credits.monthlyLimit != nil {
+                let currency = credits.currency ?? "USD"
+                let style = NumberFormatter()
+                style.numberStyle = .currency
+                style.currencyCode = currency
+                let unit = pow(10, Double(credits.decimalPlaces ?? style.maximumFractionDigits))
+                usage.spend = Spend(
+                    used: used / unit, limit: credits.monthlyLimit.map { $0 / unit }, currency: currency,
+                    usedPercentage: credits.monthlyLimit.map { $0 > 0 ? used / $0 * 100 : 100 }, period: .monthly,
+                    resetsAt: nil, isPaused: !isOn && !isUsedUp)
+            }
         }
-        return usage
+        return Place(usage: usage, knowsLimits: answer.limits != nil, knowsSpend: answer.extraUsage != nil)
     }
 
-    private static func current(used: Double?, resetsAt: Date?, _ now: Date) -> Limit? {
-        guard let used, let resetsAt, (0...100).contains(used), resetsAt > now else { return nil }
-        return Limit(usedPercentage: used, resetsAt: resetsAt)
+    private static func current(
+        used: Double?, resetsAt: Date?, hours: Double, _ readAt: Date, _ now: Date
+    ) -> Limit? {
+        guard let used, used >= 0, resetsAt ?? readAt.addingTimeInterval(hours * 3600) > now else { return nil }
+        return Limit(usedPercentage: min(used, 100), resetsAt: resetsAt)
     }
 
     private static func date(_ text: String) -> Date? {
@@ -254,21 +327,28 @@ public struct PlanUsage: Equatable, Sendable {
     }
 
     private static func decode<File: Decodable>(_ type: File.Type, _ url: URL) -> File? {
+        (try? Data(contentsOf: url)).flatMap { decode(type, $0) }
+    }
+
+    private static func decode<File: Decodable>(_ type: File.Type, _ data: Data) -> File? {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return (try? Data(contentsOf: url)).flatMap { try? decoder.decode(type, from: $0) }
+        return try? decoder.decode(type, from: data)
     }
 }
 
 /// Why there are no limits to show.
 enum MissingLimits {
-    case notInstalled, signedOut, asking, none
+    case notInstalled, signedOut, asking, failed, none
 
     var text: String {
         switch self {
         case .notInstalled: return "Install Claude Code to see how much is left of your limits."
         case .signedOut: return "Sign in to Claude Code to see how much is left of your limits."
         case .asking: return "Asking Claude Code for your limits…"
+        case .failed:
+            return
+                "Claude Code didn’t answer. The app tries again in a few minutes. If this stays, update Claude Code."
         case .none:
             return
                 "Claude Code gave no limits for this account. If it has one, type /usage in Claude Code in a terminal once."

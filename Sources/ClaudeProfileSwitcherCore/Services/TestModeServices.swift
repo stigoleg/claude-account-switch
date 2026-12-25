@@ -57,7 +57,10 @@ struct TestModeClaudeCodeRunner: ClaudeCodeRunning {
     }
     func runCommand(_ arguments: [String], configDirectory: URL, timeout: TimeInterval) async throws {}
     func usageReport(configDirectory: URL) async throws -> Data {
-        try Data(contentsOf: configDirectory.appendingPathComponent("test-usage-answer.jsonl"))
+        try Data().write(to: configDirectory.appendingPathComponent("test-usage-asked"))
+        let wait = configDirectory.appendingPathComponent("test-usage-wait").path
+        while FileManager.default.fileExists(atPath: wait) { try await Task.sleep(for: .milliseconds(10)) }
+        return try Data(contentsOf: configDirectory.appendingPathComponent("test-usage-answer.jsonl"))
     }
 
     /// Stands in for the Terminal window; the "user" finishes after a moment.

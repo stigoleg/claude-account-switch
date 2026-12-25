@@ -125,8 +125,17 @@ public final class AppViewModel {
     /// Empty until the first count is done, which can take a few seconds.
     public private(set) var tokenUsage: [UUID: TokenUsage] = [:]
     private let tokenCounter = TokenCounter()
-    private var askedForLimits: [UUID: Date] = [:]
-    private var answeredLimits: Set<UUID> = []
+    /// When Claude Code was last asked for limits, and what came of it.
+    private struct Asked {
+        enum Outcome { case waiting, answered, failed }
+        let at: Date
+        let account: String?
+        var outcome: Outcome
+    }
+    private var asked: [UUID: Asked] = [:]
+    /// Claude Code runs in the profiles' folders until this is done.
+    private var asking: Task<Void, Never>?
+    private var lastLookedAtUsage = Date.distantPast
 
     public func refreshFromDisk() {
         let health = manager.layoutHealth
@@ -145,6 +154,7 @@ public final class AppViewModel {
 
     /// Only while someone looks: there can be gigabytes of history the first time.
     func refreshUsage() async {
+        lastLookedAtUsage = .now
         refreshLimits()
         async let asked: Void = askForLimits()
         await countTokens()
@@ -154,29 +164,82 @@ public final class AppViewModel {
     /// Has Claude Code ask for the limits of every profile, also of those that
     /// are not in use. It takes some seconds, so what was known stays meanwhile.
     private func askForLimits() async {
-        let due = store.profiles.filter {
-            showsPins(of: $0) && status(for: $0).cli.state != .signedOut
-                && Date.now.timeIntervalSince(askedForLimits[$0.id] ?? .distantPast) > 5 * 60
+        if let asking { return await asking.value }
+        let due = store.profiles.filter(isDueForLimits)
+        guard !due.isEmpty else { return }
+        let task = Task {
+            await ask(due)
+            asking = nil
         }
-        for profile in due { askedForLimits[profile.id] = .now }
-        await withTaskGroup(of: (Profile, Data?).self) { group in
+        asking = task
+        await task.value
+    }
+
+    private func isDueForLimits(_ profile: Profile) -> Bool {
+        // Not while folders are moved, or compared for copying.
+        if case .copyConfig = sheet { return false }
+        guard !isSwitching, showsPins(of: profile),
+            ![.signedOut, .checking].contains(status(for: profile).cli.state)
+        else { return false }
+        guard let last = asked[profile.id] else { return true }
+        let minutes = last.outcome == .failed ? 2.0 : 5
+        return !(0...minutes * 60).contains(Date.now.timeIntervalSince(last.at))
+            || last.account != PlanUsage.account(cliDirectory: store.cliDirectory(profile))
+    }
+
+    private func ask(_ profiles: [Profile]) async {
+        typealias Answer = (profile: Profile, asked: Asked, report: Data?)
+        await withTaskGroup(of: Answer.self) { group in
             let runner = manager.claudeCodeRunner
-            for (index, profile) in due.enumerated() {
+            for (index, profile) in profiles.enumerated() {
                 // Each is a whole Claude Code.
-                if index >= 3, let answer = await group.next() { take(answer) }
+                if index >= 3, let answer = await group.next() { take(answer.profile, answer.asked, answer.report) }
+                // Something else may have started, or the profile may be gone.
+                guard store.profiles.contains(where: { $0.id == profile.id }), isDueForLimits(profile) else { continue }
                 let folder = store.cliDirectory(profile)
-                group.addTask { (profile, try? await runner.usageReport(configDirectory: folder)) }
+                let account = PlanUsage.account(cliDirectory: folder)
+                let last = asked[profile.id]
+                let now = Asked(
+                    at: .now, account: account,
+                    outcome: last.flatMap { $0.account == account ? $0.outcome : nil } ?? .waiting)
+                asked[profile.id] = now
+                group.addTask { (profile, now, try? await runner.usageReport(configDirectory: folder)) }
             }
-            for await answer in group { take(answer) }
+            for await answer in group { take(answer.profile, answer.asked, answer.report) }
         }
     }
 
-    private func take(_ answer: (profile: Profile, report: Data?)) {
-        answeredLimits.insert(answer.profile.id)
-        // Signed out while Claude Code was asking.
-        guard let report = answer.report, status(for: answer.profile).cli.state != .signedOut else { return }
-        PlanUsage.save(report: report, cliDirectory: store.cliDirectory(answer.profile))
+    private func take(_ profile: Profile, _ question: Asked, _ report: Data?) {
+        let folder = store.cliDirectory(profile)
+        // Someone signed in or out while Claude Code was asking.
+        guard asked[profile.id]?.at == question.at, status(for: profile).cli.state != .signedOut else { return }
+        guard PlanUsage.account(cliDirectory: folder) == question.account else {
+            return asked[profile.id] = nil
+        }
+        asked[profile.id]?.outcome = report == nil ? .failed : .answered
+        guard let report else { return }
+        PlanUsage.save(report: report, cliDirectory: folder)
         refreshLimits()
+    }
+
+    /// The next account has its own limits.
+    private func forgetLimits(of profile: Profile) {
+        asked[profile.id] = nil
+        PlanUsage.forget(cliDirectory: store.cliDirectory(profile))
+        refreshLimits()
+    }
+
+    /// Claude Code would make a folder anew that is moved away under it.
+    private func whenClaudeCodeIsDone(_ change: @escaping @MainActor () throws -> Void) {
+        guard asking == nil else {
+            runExclusive { try change() }
+            return
+        }
+        do {
+            try change()
+        } catch {
+            reportError(error.localizedDescription)
+        }
     }
 
     private func countTokens() async {
@@ -189,7 +252,11 @@ public final class AppViewModel {
     func missingLimits(for profile: Profile) -> MissingLimits {
         if surfaces.cli == .notInstalled { return .notInstalled }
         if status(for: profile).cli.state == .signedOut { return .signedOut }
-        return answeredLimits.contains(profile.id) ? .none : .asking
+        switch asked[profile.id]?.outcome {
+        case .waiting, nil: return .asking
+        case .answered: return MissingLimits.none
+        case .failed: return .failed
+        }
     }
 
     public init(environment: [String: String] = ProcessInfo.processInfo.environment) {
@@ -336,8 +403,10 @@ public final class AppViewModel {
         let activeID = store.activeProfileID
         for profile in profiles {
             var status = inspector.status(for: profile, activeProfileID: activeID)
-            if !status.cli.isSignedIn { status.cli = loginStatuses[profile.id]?.cli ?? .checking }
+            let before = loginStatuses[profile.id]?.cli
+            if !status.cli.isSignedIn { status.cli = before ?? .checking }
             loginStatuses[profile.id] = status
+            askAfterSignIn(profile.id, before: before?.state)
             Task { [weak self] in
                 let status = await inspector.statusWithKeychain(for: profile, activeProfileID: activeID)
                 self?.applySignInStatus(status, for: profile.id, refresh: refresh)
@@ -350,8 +419,17 @@ public final class AppViewModel {
     private func applySignInStatus(_ status: ProfileLoginStatus, for id: UUID, refresh: Int) {
         guard refresh > appliedRefreshes[id, default: 0], loginStatuses[id] != nil else { return }
         appliedRefreshes[id] = refresh
+        let before = loginStatuses[id]?.cli.state
         // Desktop was read from disk when the newest refresh started.
         loginStatuses[id]?.cli = status.cli
+        askAfterSignIn(id, before: before)
+    }
+
+    private func askAfterSignIn(_ id: UUID, before: SurfaceStatus.State?) {
+        guard loginStatuses[id]?.cli.state == .signedIn, before != .signedIn else { return }
+        if before == .signedOut { asked[id] = nil }
+        // Whoever looks should not have to wait for the next time.
+        if Date.now.timeIntervalSince(lastLookedAtUsage) < 60 { Task { await askForLimits() } }
     }
 
     public func refreshShellIntegrationState() {
@@ -392,12 +470,10 @@ public final class AppViewModel {
             reportError("Switch to another profile before accepting deletion of “\(profile.name)”.")
             return
         }
-        do {
+        whenClaudeCodeIsDone { [self] in
             try manager.delete(profile)
             sync.resolvePendingRemoteDeletion(for: profile.id)
             refreshLoginStatuses()
-        } catch {
-            reportError(error.localizedDescription)
         }
     }
 
@@ -626,11 +702,9 @@ public final class AppViewModel {
     }
 
     public func delete(_ profile: Profile) {
-        do {
+        whenClaudeCodeIsDone { [self] in
             try manager.delete(profile)
             refreshLoginStatuses()
-        } catch {
-            reportError(error.localizedDescription)
         }
     }
 
@@ -713,6 +787,12 @@ public final class AppViewModel {
         signInNote(for: profile) ?? planUsage[profile.id]?.summary()
     }
 
+    /// For VoiceOver, which has no rings.
+    func spokenNote(for profile: Profile) -> String? {
+        let notes = [signInNote(for: profile), planUsage[profile.id]?.summary()].compactMap { $0 }
+        return notes.isEmpty ? nil : notes.joined(separator: ", ")
+    }
+
     /// Around the profile's circle, the same everywhere.
     func ring(for profile: Profile) -> Orb.Ring {
         if isBusy(profile) { return .busy }
@@ -792,7 +872,9 @@ public final class AppViewModel {
     /// escapes), errors are routed through `reportError`, and a user-initiated
     /// cancellation is swallowed silently.
     @discardableResult
-    private func runExclusive(_ op: @escaping @MainActor () async throws -> Void) -> Task<Void, Never>? {
+    private func runExclusive(
+        waitsForClaudeCode: Bool = true, _ op: @escaping @MainActor () async throws -> Void
+    ) -> Task<Void, Never>? {
         guard !isSwitching else {
             reportBusy()
             return nil
@@ -800,6 +882,7 @@ public final class AppViewModel {
         isSwitching = true
         return Task { [weak self] in
             defer { self?.isSwitching = false }
+            if waitsForClaudeCode { await self?.asking?.value }
             do {
                 try await op()
             } catch is CancellationError {
@@ -813,7 +896,8 @@ public final class AppViewModel {
     @discardableResult
     public func switchTo(_ profile: Profile, relaunchDesktop: Bool = true) -> Task<Void, Never>? {
         let previous = store.activeProfileID
-        return runExclusive { [self] in
+        // Doesn't touch the folders that Claude Code uses.
+        return runExclusive(waitsForClaudeCode: false) { [self] in
             switchingTo = profile.id
             defer {
                 switchingTo = nil
@@ -893,6 +977,7 @@ public final class AppViewModel {
             defer { refresher.cancel() }
 
             do {
+                if method != .desktop { await self.asking?.value }
                 try await self.manager.signIn(profile, method: method) { phase in
                     self.signInPhase = phase
                 }
@@ -924,10 +1009,12 @@ public final class AppViewModel {
     private func followTerminalSignIn(_ profile: Profile) {
         terminalSignIns[profile.id]?.cancel()
         terminalSignIns[profile.id] = Task { [weak self] in
-            _ = await self?.manager.waitForCLISignIn(profile)
+            let isSignedIn = await self?.manager.waitForCLISignIn(profile) == true
             guard !Task.isCancelled, let self else { return }
             self.terminalSignIns[profile.id] = nil
+            if isSignedIn { self.forgetLimits(of: profile) }
             self.refreshSignInBadges(for: [profile])
+            await self.askForLimits()
         }
     }
 
@@ -955,6 +1042,7 @@ public final class AppViewModel {
         runExclusive { [self] in
             defer { refreshLoginStatuses() }
             try await manager.signOut(profile, surfaces: surfaces)
+            if surfaces.contains(.cli) { asked[profile.id] = nil }
         }
     }
 
@@ -965,7 +1053,9 @@ public final class AppViewModel {
         from source: Profile, to target: Profile,
         categories: Set<CopyCategory>, mode: CopyMode
     ) async throws -> CopyPlan {
-        try await manager.copyConfigPlan(from: source, to: target, categories: categories, mode: mode)
+        // It changes a file that is compared.
+        await asking?.value
+        return try await manager.copyConfigPlan(from: source, to: target, categories: categories, mode: mode)
     }
 
     public func performConfigCopy(
@@ -978,6 +1068,7 @@ public final class AppViewModel {
             isSwitching = false
             refreshLoginStatuses()
         }
+        await asking?.value
         return try await manager.performConfigCopy(plan, resolutions: resolutions, from: source, to: target)
     }
 

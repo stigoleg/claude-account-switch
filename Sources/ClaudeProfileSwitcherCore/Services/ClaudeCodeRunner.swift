@@ -87,17 +87,19 @@ public struct ClaudeCodeRunner: ClaudeCodeRunning, Sendable {
 
     /// Uses no tokens, saves no session, and runs none of the user's hooks.
     public func usageReport(configDirectory: URL) async throws -> Data {
-        let empty = FileManager.default.temporaryDirectory
+        let scratch = FileManager.default.temporaryDirectory
             .appendingPathComponent("ClaudeProfileSwitcher-usage", isDirectory: true)
-        try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         let output = try await run(
             arguments: [
                 "-p", "--safe-mode", "--no-session-persistence", "--output-format", "stream-json", "--verbose",
-                "/usage",
+                // After some seconds, Claude Code deletes sessions that are older
+                // than this. Being asked for usage is no reason to.
+                "--settings", #"{"cleanupPeriodDays":3650}"#, "/usage",
             ], configDirectory: configDirectory,
             // Claude Code tidies its plugins at every start like this one, and
-            // may remove some that are only turned off. Let it tidy an empty folder.
-            adding: ["CLAUDE_CODE_PLUGIN_CACHE_DIR": empty.path, "DISABLE_AUTOUPDATER": "1"], directory: empty,
+            // may remove some that are only turned off. Let it tidy a folder without any.
+            adding: ["CLAUDE_CODE_PLUGIN_CACHE_DIR": scratch.path, "DISABLE_AUTOUPDATER": "1"], directory: scratch,
             timeout: 30)
         try Self.requireSuccess(output)
         return output.stdout
