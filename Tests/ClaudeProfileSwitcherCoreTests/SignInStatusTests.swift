@@ -426,10 +426,99 @@ final class SignInStatusTests: XCTestCase {
         await vm.refreshUsage()
         XCTAssertEqual(vm.tokenUsage[first.id]?.lastSevenDays.total, 1_000)
         XCTAssertEqual(vm.tokenUsage[work.id]?.lastSevenDays.total, 2_000)
-        XCTAssertEqual(vm.planUsage[first.id]?.fiveHour?.leftText, "37%")
-        XCTAssertNil(vm.menuNote(for: first), "the active one has it below the list")
-        XCTAssertEqual(vm.menuNote(for: work)?.hasPrefix("37% left ("), true, vm.menuNote(for: work) ?? "nothing")
-        XCTAssertEqual(vm.missingLimits(for: first), .needsSetup)
+        XCTAssertEqual(vm.planUsage[first.id]?.fiveHour?.leftText, "37% left")
+        for profile in [first, work] {
+            let note = vm.menuNote(for: profile)
+            XCTAssertEqual(note?.hasPrefix("37% left ("), true, note ?? "nothing")
+            XCTAssertEqual(vm.ring(for: profile), .usage([0.626, nil]))
+        }
+    }
+
+    func testClaudeCodeIsAskedForTheLimitsOfEveryProfile() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, first) = try await makeViewModel(in: tmp)
+        for name in ["Work", "Signed out", "No limits", "Fifth"] {
+            try vm.createProfile(named: name, colorHex: "#654321")
+        }
+        let profiles = vm.store.profiles
+        func answer(_ profile: Profile, _ percent: Int) throws {
+            let resets = Date.now.addingTimeInterval(3600).formatted(.iso8601)
+            try """
+            {"type":"assistant","usage_report":{"rate_limits":{"limits":[{"kind":"session","percent":\(percent),\
+            "resets_at":"\(resets)"}]}}}
+            """.write(
+                to: vm.store.cliDirectory(profile).appendingPathComponent("test-usage-answer.jsonl"), atomically: true,
+                encoding: .utf8)
+        }
+        for (index, profile) in profiles.enumerated() where profile.name != "No limits" {
+            try answer(profile, 10 + index)
+        }
+        for profile in profiles where profile.name != "Signed out" {
+            try "{}".write(
+                to: vm.store.cliDirectory(profile).appendingPathComponent(".credentials.json"), atomically: true,
+                encoding: .utf8)
+        }
+        XCTAssertEqual(vm.missingLimits(for: first), .asking)
+        vm.refreshLoginStatuses()
+        await eventually("signed out") { vm.status(for: profiles[2]).cli.state == .signedOut }
+        await vm.refreshUsage()
+        XCTAssertEqual(
+            profiles.map { vm.planUsage[$0.id]?.fiveHour?.usedPercentage }, [10, 11, nil, nil, 14],
+            "also of profiles that are not in use")
+        XCTAssertEqual(vm.missingLimits(for: profiles[2]), .signedOut)
+        XCTAssertEqual(vm.missingLimits(for: profiles[3]), MissingLimits.none)
+        XCTAssertEqual(vm.ring(for: first), .usage([0.1, nil]), "the weekly ring keeps its place")
+        XCTAssertEqual(vm.ring(for: profiles[3]), .none)
+        try """
+        {"oauthAccount":{"accountUuid":"a"},"cachedUsageUtilization":{"accountUuid":"a",\
+        "fetchedAtMs":\(Date.now.timeIntervalSince1970 * 1000),"utilization":{"extra_usage":\
+        {"is_enabled":true,"monthly_limit":null,"used_credits":1200,"utilization":null,"currency":"USD"}}}}
+        """.write(
+            to: vm.store.cliDirectory(profiles[3]).appendingPathComponent(".claude.json"), atomically: true,
+            encoding: .utf8)
+        await vm.refreshUsage()
+        XCTAssertEqual(vm.planUsage[profiles[3].id]?.spend?.used, 12)
+        XCTAssertEqual(vm.ring(for: profiles[3]), .none, "nothing to measure against")
+
+        // Asking starts a whole Claude Code, so not every time.
+        try answer(first, 90)
+        await vm.refreshUsage()
+        XCTAssertEqual(vm.planUsage[first.id]?.fiveHour?.usedPercentage, 10)
+
+        // The next account has its own limits.
+        try await vm.manager.signOut(first, surfaces: [.cli])
+        vm.refreshFromDisk()
+        XCTAssertNil(vm.planUsage[first.id])
+    }
+
+    /// Below the list, until someone goes to another profile.
+    func testThePanelShowsTheUsageOfTheProfileThatIsLookedAt() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, first) = try await makeViewModel(in: tmp)
+        try vm.createProfile(named: "Work", colorHex: "#654321")
+        let work = try XCTUnwrap(vm.store.profiles.last)
+        vm.refreshFromDisk()
+        let model = SwitcherModel(vm: vm)
+        var pointer = CGPoint.zero
+        model.pointer = { pointer }
+        model.open()
+        XCTAssertEqual(model.selection, work.id, "Return switches")
+        XCTAssertEqual(model.usageProfile?.id, first.id)
+        model.hover(work.id)
+        XCTAssertEqual(model.usageProfile?.id, first.id, "the panel opened under a pointer that lies still")
+        pointer.x = 5
+        model.hover(work.id)
+        XCTAssertEqual(model.usageProfile?.id, work.id)
+        XCTAssertTrue(model.handle(.down))
+        XCTAssertEqual(model.usageProfile?.id, first.id)
+        model.query = "wo"
+        XCTAssertEqual(model.usageProfile?.id, work.id)
+        model.query = "nobody"
+        XCTAssertEqual(model.usageProfile?.id, first.id)
+        model.open()
+        XCTAssertEqual(model.usageProfile?.id, first.id)
     }
 
     /// The buttons at the bottom must be on the screen, however many profiles there are.

@@ -53,6 +53,13 @@ struct Sidebar: View {
         // VoiceOver reads this side first, and not line by line across the window.
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Profiles")
+        // The window keeps its views when it is closed.
+        .task(id: vm.profilesWindowVisible) {
+            while vm.profilesWindowVisible, !Task.isCancelled {
+                await vm.refreshUsage()
+                try? await Task.sleep(for: .seconds(30))
+            }
+        }
     }
 
     private func isSettings(_ page: WindowPage?) -> Bool {
@@ -62,7 +69,7 @@ struct Sidebar: View {
 
     private func label(_ text: String, symbol: String) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: symbol).frame(width: 18).accessibilityHidden(true)
+            Image(systemName: symbol).frame(width: 28).accessibilityHidden(true)
             Text(text)
         }
     }
@@ -81,10 +88,12 @@ private struct ProfileItem: View {
             vm.page = .profile(profile.id)
         } label: {
             HStack(spacing: 10) {
+                let ring = vm.ring(for: profile)
                 Orb(
-                    name: profile.name, hex: profile.colorHex, isActive: isActive, size: 18,
-                    ring: vm.isBusy(profile) ? .busy : .none, onFrame: true
+                    name: profile.name, hex: profile.colorHex, isActive: isActive, size: ring == .none ? 18 : 28,
+                    ring: ring, onFrame: true
                 )
+                .frame(width: 28)
                 .reportsPosition(when: isActive)
                 Text(profile.name).lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 0)
@@ -95,11 +104,11 @@ private struct ProfileItem: View {
         }
         .buttonStyle(FrameButtonStyle(isSelected: isShown))
         .keyboardShortcut(number < 10 ? KeyboardShortcut(KeyEquivalent(Character("\(number)"))) : nil)
-        .help(profile.name)
+        .modifier(UsageOnHover(vm: vm, profile: profile))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(profile.name)
         .accessibilityValue(
-            [isActive ? "Active" : nil, vm.layoutHealth == .healthy ? vm.signInNote(for: profile) : nil]
+            [isActive ? "Active" : nil, vm.layoutHealth == .healthy ? vm.menuNote(for: profile) : nil]
                 .compactMap { $0 }.joined(separator: ", ")
         )
         .accessibilityAddTraits(isShown ? [.isButton, .isSelected] : .isButton)

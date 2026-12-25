@@ -42,8 +42,9 @@ struct SwitcherView: View {
                 SearchField(query: $model.query).focused($searchFocused).onAppear { searchFocused = true }
                 profiles
                 if model.rows.isEmpty { FrameNote("No profile has that name.") }
-                if vm.layoutHealth == .healthy, let active = vm.store.activeProfile {
-                    PanelUsage(vm: vm, profile: active) { model.perform(.sharedSetup(active.id)) }.padding(.top, 6)
+                if vm.layoutHealth == .healthy, let profile = model.usageProfile {
+                    UsageDetails(vm: vm, profile: profile).modifier(OnPage()).themed(vm.palette(for: profile.colorHex))
+                        .padding(.top, 6)
                 }
             } else {
                 setup
@@ -150,9 +151,8 @@ private struct SwitcherRow: View {
         } label: {
             HStack(spacing: 11) {
                 Orb(
-                    name: profile.name, hex: profile.colorHex, isActive: isActive, size: 32,
-                    ring: vm.planUsage[profile.id]?.fiveHour.map { .usage($0.usedPercentage / 100) } ?? .none,
-                    onFrame: true
+                    name: profile.name, hex: profile.colorHex, isActive: isActive, size: 36,
+                    ring: vm.ring(for: profile), onFrame: true
                 )
                 .reportsPosition(when: isActive)
                 VStack(alignment: .leading, spacing: 1) {

@@ -49,6 +49,25 @@ final class ClaudeCodeRunnerTests: XCTestCase {
         }
     }
 
+    /// Every start like this one tidies the plugins, and must not reach the user's.
+    func testAskingForUsageLeavesTheProfileAlone() async throws {
+        let (root, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let claude = try makeClaude(
+            #"printf '%s\n' "$CLAUDE_CONFIG_DIR" "$CLAUDE_CODE_PLUGIN_CACHE_DIR" "$(pwd -P)" "$(ls -A | wc -l)" "$@""#,
+            in: root)
+        let runner = ClaudeCodeRunner(candidates: [claude], timeout: 10)
+        let output = try await runner.usageReport(configDirectory: root)
+        let lines = String(decoding: output, as: UTF8.self).split(separator: "\n").map(String.init)
+        XCTAssertEqual(lines[0], root.path)
+        let plugins = URL(fileURLWithPath: lines[1]).resolvingSymlinksInPath().path
+        XCTAssertFalse(plugins.hasPrefix(root.resolvingSymlinksInPath().path))
+        XCTAssertEqual(URL(fileURLWithPath: lines[2]).resolvingSymlinksInPath().path, plugins)
+        for argument in ["-p", "--safe-mode", "--no-session-persistence", "/usage"] {
+            XCTAssertTrue(lines.contains(argument), argument)
+        }
+    }
+
     private func makeClaude(_ script: String, in root: URL) throws -> URL {
         let executable = root.appendingPathComponent("claude")
         try ("#!/bin/sh\n" + script + "\n").write(to: executable, atomically: true, encoding: .utf8)
