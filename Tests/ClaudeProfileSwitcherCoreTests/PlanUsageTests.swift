@@ -284,12 +284,12 @@ final class PlanUsageTests: XCTestCase {
         XCTAssertEqual(usage.fiveHour?.usedPercentage, 85)
         XCTAssertEqual(usage.readAt, now.addingTimeInterval(-60))
 
-        // Unused limits always look the same, so that says nothing.
+        // Also when nothing was used by then.
         try write(
-            enterprise("null", limits: "[\(session(0))]", at: now.addingTimeInterval(-8 * 86_400)), ".claude.json",
-            folder)
+            enterprise("null", limits: "[\(session(0))]", at: now.addingTimeInterval(-50)), ".claude.json", folder)
+        try statusLine(35, at: now.addingTimeInterval(-10), in: folder)
         PlanUsage.save(report: report("[\(session(0))]"), cliDirectory: folder, now: now)
-        XCTAssertEqual(PlanUsage.read(cliDirectory: folder, now: now)?.fiveHour?.leftText, "100% left")
+        XCTAssertEqual(PlanUsage.read(cliDirectory: folder, now: now)?.fiveHour?.usedPercentage, 35)
         // From before the clock was corrected.
         try statusLine(70, at: now.addingTimeInterval(86_400), in: folder)
         XCTAssertEqual(PlanUsage.read(cliDirectory: folder, now: now)?.fiveHour?.usedPercentage, 0)
@@ -301,11 +301,12 @@ final class PlanUsageTests: XCTestCase {
         let (folder, cleanup) = try TestSupport.makeTempDirectory()
         defer { cleanup() }
         let week = now.timeIntervalSince1970 + 300_000
-        func draw(_ fiveHour: String, at date: Date) throws {
+        func draw(_ fiveHour: String, weekly: Double = 41, resets: Double? = nil, at date: Date) throws {
             try write(
-                #"{"read_at":\#(date.timeIntervalSince1970),"rate_limits":{\#(fiveHour)"seven_day":{"used_percentage":41,"#
-                    + #""resets_at":\#(week)}}}"#, PlanUsage.filename, folder)
+                #"{"read_at":\#(date.timeIntervalSince1970),"rate_limits":{\#(fiveHour)"seven_day":{"used_percentage":"#
+                    + #"\#(weekly),"resets_at":\#(resets ?? week)}}}"#, PlanUsage.filename, folder)
         }
+        func weekly() -> Double? { PlanUsage.read(cliDirectory: folder, now: now)?.sevenDay?.usedPercentage }
         try draw(
             #""five_hour":{"used_percentage":20,"resets_at":\#(now.timeIntervalSince1970 - 30)},"#,
             at: now.addingTimeInterval(-9000))
@@ -314,7 +315,37 @@ final class PlanUsageTests: XCTestCase {
             report: report(#"[{"kind":"weekly_all","percent":70,"resets_at":"\#(resets)"}]"#), cliDirectory: folder,
             now: now.addingTimeInterval(-120))
         try draw("", at: now)
-        XCTAssertEqual(PlanUsage.read(cliDirectory: folder, now: now)?.sevenDay?.usedPercentage, 70)
+        XCTAssertEqual(weekly(), 70)
+
+        // Another session was the last to save, so the idle one's was not known.
+        try draw("", weekly: 70, at: now.addingTimeInterval(-90))
+        let answer = report(#"[{"kind":"weekly_all","percent":70,"resets_at":"\#(resets)"}]"#)
+        PlanUsage.save(report: answer, cliDirectory: folder, now: now.addingTimeInterval(-60))
+        try draw("", at: now.addingTimeInterval(-10))
+        XCTAssertEqual(weekly(), 70)
+        // What Claude Code says when the server doesn't answer.
+        let noAnswer = Data(#"{"usage_report":{"rate_limits":{"limits":null,"extra_usage":null}}}"#.utf8)
+        PlanUsage.save(report: noAnswer, cliDirectory: folder, now: now.addingTimeInterval(-5))
+        XCTAssertEqual(weekly(), 70)
+        XCTAssertEqual(PlanUsage.read(cliDirectory: folder, now: now)?.readAt, now.addingTimeInterval(-60))
+
+        // It can be a whole number in one place, and not in the other.
+        try draw("", weekly: 69.6, resets: week + 1, at: now)
+        XCTAssertEqual(weekly(), 69.6)
+        try draw("", weekly: 71, at: now.addingTimeInterval(-4))
+        XCTAssertEqual(weekly(), 71)
+        // Still no answer, and then the session is idle.
+        for _ in 1...2 {
+            PlanUsage.save(report: noAnswer, cliDirectory: folder, now: now.addingTimeInterval(-3))
+            try draw("", weekly: 71, at: now)
+            XCTAssertEqual(
+                PlanUsage.read(cliDirectory: folder, now: now)?.readAt, now.addingTimeInterval(-4))
+        }
+        // The clock was wrong for a while.
+        try draw("", weekly: 71, at: now.addingTimeInterval(86_400))
+        XCTAssertEqual(weekly(), 71)
+        try draw("", weekly: 2, resets: week + 7 * 86_400, at: now)
+        XCTAssertEqual(weekly(), 2, "a new week starts from zero")
     }
 
     func testCompanyGatewayWithASpendLimit() throws {
@@ -337,6 +368,54 @@ final class PlanUsageTests: XCTestCase {
         XCTAssertTrue(early.summary(now: now).hasPrefix("50% left ("), early.summary(now: now))
         XCTAssertEqual(try read("", percent: 120)?.spend?.leftText, "0% left")
         XCTAssertNil(PlanUsage.read(cliDirectory: folder, now: now.addingTimeInterval(6000)))
+    }
+
+    /// After a limit was raised, the same week can have less used.
+    func testOnlyTheNewestAnswerTellsWhatIsOld() throws {
+        let (folder, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let resets = now.addingTimeInterval(5000).formatted(.iso8601)
+        func used() -> Double? { PlanUsage.read(cliDirectory: folder, now: now)?.fiveHour?.usedPercentage }
+        func copy(_ percent: Int, at date: Date) throws {
+            try write(
+                enterprise("null", limits: "[\(session(percent, resets: resets))]", at: date), ".claude.json", folder)
+        }
+        try copy(80, at: now.addingTimeInterval(-900))
+        PlanUsage.save(
+            report: report("[\(session(40, resets: resets))]"), cliDirectory: folder, now: now.addingTimeInterval(-60))
+        try statusLine(45, at: now, in: folder)
+        XCTAssertEqual(used(), 45)
+        try copy(80, at: now.addingTimeInterval(86_400))
+        XCTAssertEqual(used(), 45, "from before the clock was corrected")
+    }
+
+    /// From an account to a company's gateway, in a terminal.
+    func testGatewayNumberIsKeptWhenItReplacesAnAccount() throws {
+        let (folder, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let resets = now.timeIntervalSince1970 + 5000
+        let gateway =
+            #"{"read_at":\#(now.timeIntervalSince1970 - 20),"rate_limits":{"spend_limit":{"used_percentage":97,"#
+            + #""used_usd":485,"limit_usd":500,"period":"monthly","resets_at":\#(resets)}}}"#
+        let account = #"{"oauthAccount":{"accountUuid":"a"}}"#
+        func rings() -> [Double?]? { PlanUsage.read(cliDirectory: folder, now: now)?.rings }
+        try write(account, ".claude.json", folder)
+        try statusLine(90, at: now.addingTimeInterval(-600), in: folder)
+        PlanUsage.save(report: report("[\(session(91))]"), cliDirectory: folder, now: now.addingTimeInterval(-600))
+
+        try write("{}", ".claude.json", folder)
+        XCTAssertNil(rings(), "signed out")
+        try write(gateway, PlanUsage.filename, folder)
+        XCTAssertEqual(rings(), [0.97])
+        // The session doesn't write it again until it changes.
+        for _ in 1...2 {
+            PlanUsage.save(report: Data(), cliDirectory: folder, now: now)
+            XCTAssertEqual(rings(), [0.97])
+        }
+        try write(account, ".claude.json", folder)
+        XCTAssertNil(rings(), "the gateway's limit is not the account's")
+        PlanUsage.save(report: Data(), cliDirectory: folder, now: now)
+        XCTAssertNil(rings())
     }
 
     func testOldNumbersShowTheirDate() {
