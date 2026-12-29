@@ -48,6 +48,31 @@ final class PlanUsageTests: XCTestCase {
         XCTAssertNil(PlanUsage.read(cliDirectory: folder, now: now.addingTimeInterval(17 * 86_400)))
     }
 
+    func testEnterpriseRefreshKeepsTheLastBalanceAndTimeWhenClaudeCodeCannotAnswer() throws {
+        let (folder, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        try write(enterprise("null"), ".claude.json", folder)
+        XCTAssertEqual(PlanUsage.account(cliDirectory: folder)?.isUsageBasedEnterprise, true)
+        func response(_ limits: String, id: String = "usage", subtype: String = "success") -> Data {
+            Data(
+                """
+                {"type":"control_response","response":{"subtype":"\(subtype)","request_id":"\(id)",\
+                "response":{"rate_limits":\(limits)}}}
+                """.utf8)
+        }
+        let limits = #"{"extra_usage":{"is_enabled":true,"monthly_limit":50000,"used_credits":12345},"meter":{}}"#
+        XCTAssertTrue(PlanUsage.save(report: response(limits), cliDirectory: folder, now: now))
+        let saved = try String(contentsOf: folder.appendingPathComponent(PlanUsage.reportFilename), encoding: .utf8)
+        XCTAssertFalse(saved.contains("meter"))
+        let later = now.addingTimeInterval(120)
+        for failed in [response("null"), response(limits, id: "other"), response(limits, subtype: "error")] {
+            XCTAssertFalse(PlanUsage.save(report: failed, cliDirectory: folder, now: later))
+            let usage = try XCTUnwrap(PlanUsage.read(cliDirectory: folder, now: later))
+            XCTAssertEqual(usage.spend?.used, 123.45)
+            XCTAssertEqual(usage.readAt, now)
+        }
+    }
+
     func testSpendInOtherSituations() throws {
         let (folder, cleanup) = try TestSupport.makeTempDirectory()
         defer { cleanup() }
@@ -207,7 +232,7 @@ final class PlanUsageTests: XCTestCase {
         let usage = try XCTUnwrap(PlanUsage.read(cliDirectory: folder, now: now))
         XCTAssertFalse(usage.hasPlanLimits)
         XCTAssertEqual(usage.rings, [0.975])
-        // Such an account never gets a report, but it is known now who was asked.
+        // Even without a report, it is known now who was asked.
         PlanUsage.save(report: Data(), cliDirectory: folder, now: now)
         XCTAssertFalse(try XCTUnwrap(PlanUsage.read(cliDirectory: folder, now: now)).hasPlanLimits)
         try statusLine(5, at: now, in: folder)

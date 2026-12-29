@@ -2,9 +2,8 @@ import Foundation
 
 /// How much of an account's limits is used. Only Claude Code asks for it, with
 /// its own sign-in, and leaves the answer in the profile in up to three places:
-/// the status line of the shared Claude setup, the `/usage` report the app has
-/// it make, and its own copy. The last one is all there is for Enterprise
-/// accounts that pay by use.
+/// the status line of the shared Claude setup, the report the app requests,
+/// and Claude Code's own copy.
 public struct PlanUsage: Equatable, Sendable {
     /// A part of the plan that starts over after a while.
     public struct Limit: Equatable, Sendable {
@@ -100,17 +99,38 @@ public struct PlanUsage: Equatable, Sendable {
         return usage.isEmpty ? nil : usage
     }
 
-    /// Whose limits they are. Nil without a Claude account, as with an API key.
-    static func account(cliDirectory: URL) -> String? { claudeFile(cliDirectory)?.account }
+    struct Account: Equatable, Sendable {
+        let id: String
+        let isUsageBasedEnterprise: Bool
+    }
 
-    /// `output` is what Claude Code printed for `/usage`. Without a report in it,
-    /// what the same account had stays.
-    static func save(report output: Data, cliDirectory: URL, now: Date = .now) {
-        let answer = output.split(separator: UInt8(ascii: "\n")).lazy.compactMap { line -> Any? in
-            let message = try? JSONSerialization.jsonObject(with: line) as? [String: Any]
-            let limits = (message?["usage_report"] as? [String: Any])?["rate_limits"] as? [String: Any]
+    /// Whose limits they are. Nil without a Claude account, as with an API key.
+    static func account(cliDirectory: URL) -> Account? {
+        guard let claude = claudeFile(cliDirectory), let id = claude.account, let account = claude.oauthAccount?.value
+        else { return nil }
+        let byUse =
+            account.seatTier.map { $0 == "enterprise_usage_based" }
+            ?? (account.organizationType == "claude_enterprise" && claude.copy?.utilization.limits?.isEmpty != false)
+        return Account(id: id, isUsageBasedEnterprise: byUse)
+    }
+
+    /// Without a report, what the same account had stays.
+    @discardableResult
+    static func save(report output: Data, cliDirectory: URL, now: Date = .now) -> Bool {
+        let answer = output.split(separator: UInt8(ascii: "\n")).lazy.compactMap { line -> [String: Any]? in
+            guard let message = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return nil }
+            var report = message["usage_report"] as? [String: Any]
+            if message["type"] as? String == "control_response" {
+                guard let reply = message["response"] as? [String: Any], reply["request_id"] as? String == "usage",
+                    reply["subtype"] as? String == "success"
+                else { return nil }
+                report = reply["response"] as? [String: Any]
+            }
             // Both are null when the server didn't answer.
-            return limits.flatMap { $0["limits"] is [Any] || $0["extra_usage"] is [String: Any] ? $0 : nil }
+            guard let limits = report?["rate_limits"] as? [String: Any],
+                limits["limits"] is [Any] || limits["extra_usage"] is [String: Any]
+            else { return nil }
+            return limits.filter { $0.key == "limits" || $0.key == "extra_usage" }
         }.first
         let claude = claudeFile(cliDirectory)
         let reportFile = cliDirectory.appendingPathComponent(reportFilename)
@@ -150,6 +170,7 @@ public struct PlanUsage: Equatable, Sendable {
         }
         try? JSONSerialization.data(withJSONObject: file)
             .write(to: reportFile, options: .atomic)
+        return answer != nil
     }
 
     static func forget(cliDirectory: URL) {
@@ -264,6 +285,7 @@ public struct PlanUsage: Equatable, Sendable {
         struct Account: Decodable {
             let accountUuid: String
             let organizationUuid: String?
+            let organizationType, seatTier: String?
         }
         struct Copy: Decodable {
             let fetchedAtMs: Double

@@ -21,13 +21,15 @@ enum Subprocess {
     /// Runs on a dispatch thread; waiting would starve Swift's small task pool.
     static func runInBackground(
         _ executable: URL, _ arguments: [String], environment: [String: String]? = nil, directory: URL? = nil,
-        timeout: TimeInterval
+        standardInput: FileHandle = .nullDevice, timeout: TimeInterval
     ) async throws -> Output {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 continuation.resume(
                     with: Result {
-                        try run(executable, arguments, environment: environment, directory: directory, timeout: timeout)
+                        try run(
+                            executable, arguments, environment: environment, directory: directory,
+                            standardInput: standardInput, timeout: timeout)
                     })
             }
         }
@@ -36,7 +38,7 @@ enum Subprocess {
     /// Blocks the calling thread, so call it off the main actor.
     static func run(
         _ executable: URL, _ arguments: [String], environment: [String: String]? = nil, directory: URL? = nil,
-        timeout: TimeInterval
+        standardInput: FileHandle = .nullDevice, timeout: TimeInterval
     ) throws -> Output {
         let process = Process()
         process.executableURL = executable
@@ -45,7 +47,7 @@ enum Subprocess {
         if let directory { process.currentDirectoryURL = directory }
         let stdout = Collector()
         let stderr = Collector()
-        process.standardInput = FileHandle.nullDevice
+        process.standardInput = standardInput
         process.standardOutput = stdout.pipe
         process.standardError = stderr.pipe
         let exited = DispatchSemaphore(value: 0)

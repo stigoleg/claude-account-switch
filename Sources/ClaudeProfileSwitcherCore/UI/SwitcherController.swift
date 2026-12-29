@@ -11,6 +11,7 @@ final class SwitcherController: NSObject {
     /// The panel hangs from here, also when its height changes.
     private var topLeft = CGPoint.zero
     private var outsideClicks: Any?
+    private var usageTask: Task<Void, Never>?
     private var lostFocusAt: TimeInterval = 0
 
     init(vm: AppViewModel) {
@@ -110,7 +111,13 @@ final class SwitcherController: NSObject {
         vm.surfaces.refreshSoon()
         vm.refreshFromDisk()
         vm.refreshPinnedFolders()
-        Task { await vm.refreshUsage() }
+        usageTask?.cancel()
+        usageTask = Task { [vm] in
+            while !Task.isCancelled {
+                await vm.refreshUsage()
+                try? await Task.sleep(for: .seconds(30))
+            }
+        }
         model.open()
         show(at: point, takesFocus: true)
     }
@@ -135,6 +142,8 @@ final class SwitcherController: NSObject {
     }
 
     func close() {
+        usageTask?.cancel()
+        usageTask = nil
         outsideClicks.map(NSEvent.removeMonitor)
         outsideClicks = nil
         statusItem.button?.highlight(false)

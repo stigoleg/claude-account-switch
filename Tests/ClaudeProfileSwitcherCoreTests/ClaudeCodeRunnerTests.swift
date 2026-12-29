@@ -72,6 +72,29 @@ final class ClaudeCodeRunnerTests: XCTestCase {
         }
     }
 
+    func testEnterpriseSpendUsesAControlRequestWithoutAPrompt() async throws {
+        let (root, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        try #"""
+        {"oauthAccount":{"accountUuid":"a","organizationType":"claude_enterprise","seatTier":"enterprise_usage_based"}}
+        """#.write(to: root.appendingPathComponent(".claude.json"), atomically: true, encoding: .utf8)
+        let claude = try makeClaude(#"printf '%s\n' "$CLAUDE_CONFIG_DIR" "$@"; cat"#, in: root)
+        let output = try await ClaudeCodeRunner(candidates: [claude]).usageReport(configDirectory: root)
+        let lines = String(decoding: output, as: UTF8.self).split(separator: "\n").map(String.init)
+        XCTAssertEqual(lines.first, root.path)
+        XCTAssertFalse(lines.contains("/usage"))
+        for argument in ["-p", "--safe-mode", "--no-session-persistence", "--input-format", "--output-format"] {
+            XCTAssertTrue(lines.contains(argument), argument)
+        }
+        let message = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(try XCTUnwrap(lines.last).utf8)) as? [String: Any])
+        XCTAssertEqual(message["type"] as? String, "control_request")
+        XCTAssertEqual(message["request_id"] as? String, "usage")
+        let request = try XCTUnwrap(message["request"] as? [String: Any])
+        XCTAssertEqual(request["subtype"] as? String, "get_usage")
+        XCTAssertEqual(request["skip_behaviors"] as? Bool, true)
+    }
+
     private func makeClaude(_ script: String, in root: URL) throws -> URL {
         let executable = root.appendingPathComponent("claude")
         try ("#!/bin/sh\n" + script + "\n").write(to: executable, atomically: true, encoding: .utf8)

@@ -129,7 +129,7 @@ public final class AppViewModel {
     private struct Asked {
         enum Outcome { case waiting, answered, failed }
         let at: Date
-        let account: String?
+        let account: PlanUsage.Account?
         var outcome: Outcome
     }
     private var asked: [UUID: Asked] = [:]
@@ -147,17 +147,27 @@ public final class AppViewModel {
         refreshLimits()
     }
 
-    private func refreshLimits() {
-        let usage = store.profiles.reduce(into: [:]) {
-            $0[$1.id] = PlanUsage.read(cliDirectory: store.cliDirectory($1))
+    private func refreshLimits(checkSignIn: Bool = false) {
+        var signedOut: [Profile] = []
+        let usage = store.profiles.reduce(into: [UUID: PlanUsage]()) { usage, profile in
+            let folder = store.cliDirectory(profile)
+            if status(for: profile).cli.state == .signedOut,
+                PlanUsage.account(cliDirectory: folder)?.isUsageBasedEnterprise == true
+            {
+                if checkSignIn && showsPins(of: profile) { signedOut.append(profile) }
+                return
+            }
+            usage[profile.id] = PlanUsage.read(cliDirectory: folder)
         }
         if usage != planUsage { planUsage = usage }
+        // A terminal sign-in may have restored an expired Enterprise login.
+        if !signedOut.isEmpty { refreshSignInBadges(for: signedOut) }
     }
 
     /// Only while someone looks: there can be gigabytes of history the first time.
     func refreshUsage() async {
         lastLookedAtUsage = .now
-        refreshLimits()
+        refreshLimits(checkSignIn: !isSwitching && sheet == nil)
         async let asked: Void = askForLimits()
         await countTokens()
         await asked
@@ -185,7 +195,7 @@ public final class AppViewModel {
             ![.signedOut, .checking].contains(status(for: profile).cli.state)
         else { return false }
         guard let last = asked[profile.id] else { return true }
-        let minutes = last.outcome == .failed ? 2.0 : 5
+        let minutes = last.outcome == .failed ? 2.0 : (last.account?.isUsageBasedEnterprise == true ? 1 : 5)
         return !(0...minutes * 60).contains(Date.now.timeIntervalSince(last.at))
             || last.account != PlanUsage.account(cliDirectory: store.cliDirectory(profile))
     }
@@ -219,9 +229,13 @@ public final class AppViewModel {
         guard PlanUsage.account(cliDirectory: folder) == question.account else {
             return asked[profile.id] = nil
         }
-        asked[profile.id]?.outcome = report == nil ? .failed : .answered
-        guard let report else { return }
-        PlanUsage.save(report: report, cliDirectory: folder)
+        let answered = report.map { PlanUsage.save(report: $0, cliDirectory: folder) } ?? false
+        if !answered, question.account?.isUsageBasedEnterprise == true {
+            asked[profile.id]?.outcome = .failed
+            refreshSignInBadges(for: [profile])
+        } else {
+            asked[profile.id]?.outcome = report == nil ? .failed : .answered
+        }
         refreshLimits()
     }
 
@@ -445,6 +459,7 @@ public final class AppViewModel {
         let before = loginStatuses[id]?.cli.state
         // Desktop was read from disk when the newest refresh started.
         loginStatuses[id]?.cli = status.cli
+        if status.cli.state == .signedOut, before != .signedOut { refreshLimits() }
         askAfterSignIn(id, before: before)
     }
 

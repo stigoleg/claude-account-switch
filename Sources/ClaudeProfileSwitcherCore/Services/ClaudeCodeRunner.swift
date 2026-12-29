@@ -35,7 +35,7 @@ public protocol ClaudeCodeRunning: Sendable {
     func logout(configDirectory: URL?) async throws
     /// Run an arbitrary `claude` subcommand against one profile's config dir.
     func runCommand(_ arguments: [String], configDirectory: URL, timeout: TimeInterval) async throws
-    /// What Claude Code prints for `/usage`, for `PlanUsage` to read.
+    /// Claude Code's usage report or control response, for `PlanUsage` to read.
     func usageReport(configDirectory: URL) async throws -> Data
 }
 
@@ -90,24 +90,39 @@ public struct ClaudeCodeRunner: ClaudeCodeRunning, Sendable {
         let scratch = FileManager.default.temporaryDirectory
             .appendingPathComponent("ClaudeProfileSwitcher-usage", isDirectory: true)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        var arguments = [
+            "-p", "--safe-mode", "--no-session-persistence", "--output-format", "stream-json", "--verbose",
+            // After some seconds, Claude Code deletes sessions that are older
+            // than this. Being asked for usage is no reason to.
+            "--settings", #"{"cleanupPeriodDays":3650}"#,
+        ]
+        var input = FileHandle.nullDevice
+        if PlanUsage.account(cliDirectory: configDirectory)?.isUsageBasedEnterprise == true {
+            // In print mode /usage only reports this empty session on usage-based seats.
+            // Ask for account usage directly, without a prompt or a scan of transcripts.
+            arguments += ["--input-format", "stream-json"]
+            let request =
+                #"{"type":"control_request","request_id":"usage","request":{"subtype":"get_usage","skip_behaviors":true}}"#
+            let pipe = Pipe()
+            try pipe.fileHandleForWriting.write(contentsOf: Data((request + "\n").utf8))
+            try pipe.fileHandleForWriting.close()
+            input = pipe.fileHandleForReading
+        } else {
+            arguments.append("/usage")
+        }
         let output = try await run(
-            arguments: [
-                "-p", "--safe-mode", "--no-session-persistence", "--output-format", "stream-json", "--verbose",
-                // After some seconds, Claude Code deletes sessions that are older
-                // than this. Being asked for usage is no reason to.
-                "--settings", #"{"cleanupPeriodDays":3650}"#, "/usage",
-            ], configDirectory: configDirectory,
+            arguments: arguments, configDirectory: configDirectory,
             // Claude Code tidies its plugins at every start like this one, and
             // may remove some that are only turned off. Let it tidy a folder without any.
             adding: ["CLAUDE_CODE_PLUGIN_CACHE_DIR": scratch.path, "DISABLE_AUTOUPDATER": "1"], directory: scratch,
-            timeout: 30)
+            standardInput: input, timeout: 30)
         try Self.requireSuccess(output)
         return output.stdout
     }
 
     private func run(
         arguments: [String], configDirectory: URL?, adding: [String: String] = [:], directory: URL? = nil,
-        timeout: TimeInterval? = nil
+        standardInput: FileHandle = .nullDevice, timeout: TimeInterval? = nil
     ) async throws -> Subprocess.Output {
         guard let executable = executableURL() else { throw ClaudeCodeRunnerError.executableNotFound }
         var environment = ProcessInfo.processInfo.environment
@@ -115,7 +130,8 @@ public struct ClaudeCodeRunner: ClaudeCodeRunning, Sendable {
         environment["CLAUDE_PROFILE_SWITCHER_DISPATCHED"] = nil
         environment.merge(adding) { $1 }
         let output = try await Subprocess.runInBackground(
-            executable, arguments, environment: environment, directory: directory, timeout: timeout ?? self.timeout)
+            executable, arguments, environment: environment, directory: directory, standardInput: standardInput,
+            timeout: timeout ?? self.timeout)
         if output.timedOut { throw ClaudeCodeRunnerError.timedOut }
         return output
     }

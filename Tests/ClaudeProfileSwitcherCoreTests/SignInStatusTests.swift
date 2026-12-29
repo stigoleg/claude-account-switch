@@ -434,6 +434,47 @@ final class SignInStatusTests: XCTestCase {
         }
     }
 
+    func testEnterpriseSpendRefreshesInThePanelAndWindow() async throws {
+        let (tmp, cleanup) = try TestSupport.makeTempDirectory()
+        defer { cleanup() }
+        let (vm, profile) = try await makeViewModel(in: tmp)
+        let cli = vm.store.cliDirectory(profile)
+        let cached = """
+            {"oauthAccount":{"accountUuid":"a","organizationType":"claude_enterprise","seatTier":"enterprise_usage_based"},
+            "cachedUsageUtilization":{"accountUuid":"a","fetchedAtMs":\(Date.now.timeIntervalSince1970 * 1000),
+            "utilization":{"limits":[],"extra_usage":{"is_enabled":true,"monthly_limit":40000,"used_credits":4000}}}}
+            """
+        try cached.write(to: cli.appendingPathComponent(".claude.json"), atomically: true, encoding: .utf8)
+        vm.refreshLoginStatuses()
+        await eventually("signed out") { vm.status(for: profile).cli.state == .signedOut }
+        await vm.refreshUsage()
+        XCTAssertNil(vm.planUsage[profile.id], "a signed-out account cannot refresh its cached balance")
+        XCTAssertEqual(vm.ring(for: profile), .none)
+
+        let report = """
+            {"type":"control_response","response":{"request_id":"usage","subtype":"success","response":{
+            "rate_limits_available":true,"rate_limits":{"limits":[],"extra_usage":{
+            "is_enabled":true,"monthly_limit":40000,"used_credits":15000,"currency":"USD","decimal_places":2}}}}}
+            """.replacingOccurrences(of: "\n", with: "")
+        try report.write(to: cli.appendingPathComponent("test-usage-answer.jsonl"), atomically: true, encoding: .utf8)
+        try Asking(folder: cli).signIn()
+        let desktop = vm.manager.desktopCanonicalPath.appendingPathComponent("config.json")
+        try #"{"oauth:tokenCache":"x"}"#.write(to: desktop, atomically: true, encoding: .utf8)
+        // The user signed in from a terminal while the panel stayed open.
+        await vm.refreshUsage()
+        await eventually("new balance after sign-in") { vm.planUsage[profile.id]?.spend?.used == 150 }
+        let usage = try XCTUnwrap(vm.planUsage[profile.id])
+        XCTAssertEqual(usage.spend?.used, 150)
+        XCTAssertEqual(usage.spend?.limit, 400)
+        XCTAssertEqual(vm.ring(for: profile), .usage([0.375]))
+        XCTAssertEqual(vm.menuNote(for: profile), usage.summary())
+        XCTAssertEqual(PlanUsage.read(cliDirectory: cli), usage)
+        let asking = Asking(folder: cli)
+        asking.forgetQuestion()
+        await vm.refreshUsage()
+        XCTAssertFalse(asking.wasAsked, "opening both surfaces shares the recent request")
+    }
+
     func testClaudeCodeIsAskedForTheLimitsOfEveryProfile() async throws {
         let (tmp, cleanup) = try TestSupport.makeTempDirectory()
         defer { cleanup() }
